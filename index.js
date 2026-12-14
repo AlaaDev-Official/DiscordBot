@@ -720,10 +720,10 @@ client.on('messageCreate', async (message) => {
   }
 
   if (message.content === 'السلام عليكم ورحمة الله وبركاته') {
-    message.reply("Peace be upon you and Allah's mercy and blessings.").catch(() => null);
+    message.reply("وعليكم السلام ورحمة الله وبركاته.").catch(() => null);
   }
   if (message.content === 'هلا') {
-    message.reply('Hello! How can I help you?').catch(() => null);
+    message.reply('هلا والله فيك').catch(() => null);
   }
 });
 
