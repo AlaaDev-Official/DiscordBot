@@ -725,6 +725,9 @@ client.on('messageCreate', async (message) => {
   if (message.content === 'هلا') {
     message.reply('هلا والله فيك').catch(() => null);
   }
+  if (message.content === 'السلام عليكم') {
+    message.reply('وعليكم السلام').catch(() => null);
+  }
 });
 
 // Buttons, modals, and slash command handler
