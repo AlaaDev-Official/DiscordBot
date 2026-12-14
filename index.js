@@ -1,6 +1,7 @@
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
 const {
   Client,
   GatewayIntentBits,
@@ -34,7 +35,15 @@ const TICKETS_CONTAINER_NAME = '╭・🎫・『 𝐓𝐈𝐂𝐊𝐄𝐓𝐒 �
 const EVENT_ROLE_NAME = 'event creators';
 const STAFF_ROLE_NAME = 'staff';
 const activeTimers = new Map();
-const http = require('http');
+
+// Prevent unexpected errors from crashing the bot process
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled Promise Rejection:', err);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
 
 const PORT = process.env.PORT || 3000;
 http
@@ -75,7 +84,8 @@ function canCloseTicket(member, guild) {
 function loadGiveaways() {
   if (!fs.existsSync(GIVEAWAYS_FILE)) return [];
   try {
-    return JSON.parse(fs.readFileSync(GIVEAWAYS_FILE, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(GIVEAWAYS_FILE, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
@@ -105,22 +115,34 @@ function saveTicketsData(data) {
   fs.writeFileSync(TICKETS_FILE, JSON.stringify(data, null, 2), 'utf8');
 }
 
-// Ensure the ticket panel message exists in "🎫・𝐓𝐢𝐜𝐤𝐞𝐭・🎫"
+// Ensure the ticket panel message exists in "🎫・𝐓𝐢𝐜𝐤𝐞𝐭・🎫" without duplicating it
 async function ensureTicketPanels() {
   const ticketsData = loadTicketsData();
   let changed = false;
 
   for (const [, guild] of client.guilds.cache) {
     const targetChannel = guild.channels.cache.find(
-      (ch) => ch.type === ChannelType.GuildText && ch.name.trim() === TICKET_PANEL_CHANNEL_NAME.trim()
+      (ch) =>
+        ch.type === ChannelType.GuildText &&
+        ch.name.trim() === TICKET_PANEL_CHANNEL_NAME.trim()
     );
     if (!targetChannel) continue;
 
+    // 1. Check saved panel message ID
     const existingMsgId = ticketsData.panels[guild.id];
     if (existingMsgId) {
       const existingMsg = await targetChannel.messages.fetch(existingMsgId).catch(() => null);
       if (existingMsg) continue;
     }
+
+    // 2. Fallback check in recent messages to avoid duplicate panels even if panels map was reset
+    const recentMessages = await targetChannel.messages.fetch({ limit: 15 }).catch(() => null);
+    const alreadyHasPanel = recentMessages?.some(
+      (msg) =>
+        msg.author?.id === client.user.id &&
+        msg.embeds.some((emb) => emb.title && emb.title.includes('Support & Tickets'))
+    );
+    if (alreadyHasPanel) continue;
 
     const panelEmbed = new EmbedBuilder()
       .setTitle('🎫 Support & Tickets')
@@ -147,7 +169,10 @@ async function ensureTicketPanels() {
         embeds: [panelEmbed],
         components: [row],
       })
-      .catch(() => null);
+      .catch((err) => {
+        console.error('Failed to send ticket panel:', err);
+        return null;
+      });
 
     if (sent) {
       ticketsData.panels[guild.id] = sent.id;
@@ -178,15 +203,13 @@ async function getOrCreateTicketsCategory(guild, permissionOverwrites) {
     return existingTextChannel.parent;
   }
 
-  const createdCategory = await guild.channels
+  return guild.channels
     .create({
       name: TICKETS_CONTAINER_NAME,
       type: ChannelType.GuildCategory,
       permissionOverwrites,
     })
     .catch(() => null);
-
-  return createdCategory;
 }
 
 // Parse duration (s, m, h, d, or plain number in minutes) into milliseconds
@@ -200,7 +223,8 @@ function parseDuration(input) {
 
   let totalMs = 0;
   let matched = false;
-  const regex = /(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)/g;
+  const regex =
+    /(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)/g;
   let match;
 
   while ((match = regex.exec(text)) !== null) {
@@ -267,7 +291,9 @@ function buildGiveawayEmbed(g, ended = false, winners = []) {
 
 async function fetchReactionUsers(message, emojiStr) {
   const reaction = message.reactions.cache.find((r) =>
-    r.emoji.id ? r.emoji.toString() === emojiStr || r.emoji.id === emojiStr : r.emoji.name === emojiStr
+    r.emoji.id
+      ? r.emoji.toString() === emojiStr || r.emoji.id === emojiStr
+      : r.emoji.name === emojiStr
   );
   if (!reaction) return [];
 
@@ -321,7 +347,9 @@ async function finishGiveaway(giveawayId, isReroll = false) {
       if (winners.length > 0) {
         const mentions = winners.map((id) => `<@${id}>`).join(', ');
         await channel
-          .send(`Congratulations, ${mentions}! You won ${g.emoji || '🎉'} **${g.prize}** in <#${g.channelId}>!`)
+          .send(
+            `Congratulations, ${mentions}! You won ${g.emoji || '🎉'} **${g.prize}** in <#${g.channelId}>!`
+          )
           .catch(() => null);
       } else {
         await channel
@@ -336,6 +364,9 @@ async function finishGiveaway(giveawayId, isReroll = false) {
 
 function scheduleGiveaway(g) {
   if (g.ended) return;
+  if (activeTimers.has(g.id)) {
+    clearTimeout(activeTimers.get(g.id));
+  }
   const delay = Math.max(0, g.endTime - Date.now());
   const timer = setTimeout(() => {
     finishGiveaway(g.id, false);
@@ -343,7 +374,16 @@ function scheduleGiveaway(g) {
   activeTimers.set(g.id, timer);
 }
 
-async function createGiveawayRecord({ guild, channel, hostId, durationMs, winnersCount, prize, emoji, isDrop = false }) {
+async function createGiveawayRecord({
+  guild,
+  channel,
+  hostId,
+  durationMs,
+  winnersCount,
+  prize,
+  emoji,
+  isDrop = false,
+}) {
   const cleanEmoji = (emoji && emoji.trim()) || '🎉';
   const id = `gw_${Date.now().toString(36)}_${Math.floor(Math.random() * 1000)}`;
   const record = {
@@ -517,13 +557,20 @@ const commands = [
           opt.setName('giveaway_id').setDescription('Giveaway ID').setRequired(true)
         )
         .addIntegerOption((opt) =>
-          opt.setName('winners').setDescription('New winner count').setMinValue(1).setRequired(false)
+          opt
+            .setName('winners')
+            .setDescription('New winner count')
+            .setMinValue(1)
+            .setRequired(false)
         )
         .addStringOption((opt) =>
           opt.setName('prize').setDescription('New prize').setRequired(false)
         )
         .addStringOption((opt) =>
-          opt.setName('add_time').setDescription('Extra time to add (e.g. 10m, 1h)').setRequired(false)
+          opt
+            .setName('add_time')
+            .setDescription('Extra time to add (e.g. 10m, 1h)')
+            .setRequired(false)
         )
     ),
 ].map((cmd) => cmd.toJSON());
@@ -536,10 +583,10 @@ client.once('clientReady', async () => {
     await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
     console.log('Slash commands registered successfully!');
   } catch (err) {
-    console.error(err);
+    console.error('Slash command registration error:', err);
   }
 
-  // Send ticket panel if missing in "🎫・𝐓𝐢𝐜𝐤𝐞𝐭・🎫"
+  // Send ticket panel only if missing in "🎫・𝐓𝐢𝐜𝐤𝐞𝐭・🎫"
   await ensureTicketPanels();
 
   // Resume active giveaways after restart
@@ -565,7 +612,8 @@ client.on('messageCreate', async (message) => {
     });
 
     const member =
-      message.member || (await message.guild.members.fetch(message.author.id).catch(() => null));
+      message.member ||
+      (await message.guild.members.fetch(message.author.id).catch(() => null));
 
     if (!member) return;
 
@@ -600,7 +648,9 @@ client.on('interactionCreate', async (interaction) => {
       const existingChannelId = ticketsData.openTickets[interaction.user.id];
 
       if (existingChannelId) {
-        const existingCh = await interaction.guild.channels.fetch(existingChannelId).catch(() => null);
+        const existingCh = await interaction.guild.channels
+          .fetch(existingChannelId)
+          .catch(() => null);
         if (existingCh) {
           return interaction.reply({
             content: `You already have an open ticket: <#${existingCh.id}>`,
@@ -656,7 +706,10 @@ client.on('interactionCreate', async (interaction) => {
         });
       }
 
-      const category = await getOrCreateTicketsCategory(interaction.guild, permissionOverwrites);
+      const category = await getOrCreateTicketsCategory(
+        interaction.guild,
+        permissionOverwrites
+      );
 
       const ticketChannel = await interaction.guild.channels
         .create({
@@ -695,7 +748,9 @@ client.on('interactionCreate', async (interaction) => {
         );
 
       await ticketChannel.send({
-        content: staffRole ? `<@${interaction.user.id}> <@&${staffRole.id}>` : `<@${interaction.user.id}>`,
+        content: staffRole
+          ? `<@${interaction.user.id}> <@&${staffRole.id}>`
+          : `<@${interaction.user.id}>`,
         embeds: [welcomeEmbed],
         components: [row],
       });
@@ -734,7 +789,16 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  const giveawayCommands = ['gcreate', 'gstart', 'gdrop', 'gend', 'greroll', 'gdelete', 'glist', 'giveaway'];
+  const giveawayCommands = [
+    'gcreate',
+    'gstart',
+    'gdrop',
+    'gend',
+    'greroll',
+    'gdelete',
+    'glist',
+    'giveaway',
+  ];
 
   if (interaction.isModalSubmit() && interaction.customId.startsWith('gcreate_modal:')) {
     if (!hasEventCreatorRole(interaction)) {
@@ -795,8 +859,10 @@ client.on('interactionCreate', async (interaction) => {
   const cmd = interaction.commandName;
 
   if (cmd === 'ping') {
-    const sent = await interaction.reply({ content: 'Pinging...', fetchReply: true });
-    const roundtrip = sent.createdTimestamp - interaction.createdTimestamp;
+    const sent = await interaction.reply({ content: 'Pinging...', withResponse: true });
+    const sentTimestamp =
+      sent.resource?.message?.createdTimestamp || sent.createdTimestamp || Date.now();
+    const roundtrip = Math.max(0, sentTimestamp - interaction.createdTimestamp);
     const apiPing = Math.round(client.ws.ping);
     return interaction.editReply(
       `Pong! Latency is **${roundtrip}ms** | API Ping is **${apiPing}ms**.`
@@ -805,7 +871,11 @@ client.on('interactionCreate', async (interaction) => {
 
   if (cmd === 'clear' && interaction.options.getSubcommand() === 'msgs') {
     const amount = interaction.options.getInteger('amount');
-    if (!interaction.channel || !interaction.channel.isTextBased() || !interaction.channel.bulkDelete) {
+    if (
+      !interaction.channel ||
+      !interaction.channel.isTextBased() ||
+      !interaction.channel.bulkDelete
+    ) {
       return interaction.reply({
         content: 'Cannot delete messages in this channel.',
         ephemeral: true,
@@ -815,7 +885,8 @@ client.on('interactionCreate', async (interaction) => {
     const deleted = await interaction.channel.bulkDelete(amount, true).catch(() => null);
     if (!deleted) {
       return interaction.reply({
-        content: 'Failed to delete messages. Make sure I have **Manage Messages** permission and messages are under 14 days old.',
+        content:
+          'Failed to delete messages. Make sure I have **Manage Messages** permission and messages are under 14 days old.',
         ephemeral: true,
       });
     }
@@ -868,7 +939,8 @@ client.on('interactionCreate', async (interaction) => {
 
       if (!durationMs) {
         return interaction.reply({
-          content: 'Invalid duration format. Try something like `10m`, `2h`, `1d`, or `30 minutes`.',
+          content:
+            'Invalid duration format. Try something like `10m`, `2h`, `1d`, or `30 minutes`.',
           ephemeral: true,
         });
       }
@@ -986,7 +1058,10 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: 'Giveaway not found in this server.', ephemeral: true });
     }
     if (!g.ended) {
-      return interaction.reply({ content: 'Giveaway is still running. End it first or use /gend.', ephemeral: true });
+      return interaction.reply({
+        content: 'Giveaway is still running. End it first or use /gend.',
+        ephemeral: true,
+      });
     }
 
     const res = await finishGiveaway(id, true);
@@ -999,21 +1074,27 @@ client.on('interactionCreate', async (interaction) => {
   if (cmd === 'gdelete') {
     const id = interaction.options.getString('giveaway_id').trim();
     const giveaways = loadGiveaways();
-    const idx = giveaways.findIndex((item) => item.id === id && item.guildId === interaction.guild.id);
+    const idx = giveaways.findIndex(
+      (item) => item.id === id && item.guildId === interaction.guild.id
+    );
 
     if (idx === -1) {
       return interaction.reply({ content: 'Giveaway not found in this server.', ephemeral: true });
     }
 
-    const g = giveaways[idx];
+    const removed = giveaways[idx];
     if (activeTimers.has(id)) {
       clearTimeout(activeTimers.get(id));
       activeTimers.delete(id);
     }
 
-    const channel = await interaction.guild.channels.fetch(g.channelId).catch(() => null);
-    const msg = channel ? await channel.messages.fetch(g.messageId).catch(() => null) : null;
-    if (msg) await msg.delete().catch(() => null);
+    const channel = await interaction.guild.channels
+      .fetch(removed.channelId)
+      .catch(() => null);
+    if (channel && removed.messageId) {
+      const msg = await channel.messages.fetch(removed.messageId).catch(() => null);
+      if (msg) await msg.delete().catch(() => null);
+    }
 
     giveaways.splice(idx, 1);
     saveGiveaways(giveaways);
@@ -1027,27 +1108,30 @@ client.on('interactionCreate', async (interaction) => {
     );
 
     if (giveaways.length === 0) {
-      return interaction.reply({ content: 'There are no active giveaways in this server.', ephemeral: true });
+      return interaction.reply({
+        content: 'No active giveaways running in this server.',
+        ephemeral: true,
+      });
     }
 
     const lines = giveaways.map(
       (g) =>
-        `• \`${g.id}\` — ${g.emoji || '🎉'} **${g.prize}** in <#${g.channelId}> | Winners: **${g.winnersCount}** | Ends in <t:${Math.floor(g.endTime / 1000)}:R>`
+        `• **${g.prize}** (\`${g.id}\`) in <#${g.channelId}> — ends <t:${Math.floor(
+          g.endTime / 1000
+        )}:R>`
     );
 
-    const embed = new EmbedBuilder()
-      .setTitle('Active Giveaways')
-      .setColor(0x5865f2)
-      .setDescription(lines.join('\n'));
-
-    return interaction.reply({ embeds: [embed], ephemeral: true });
+    return interaction.reply({
+      content: `**Active Giveaways:**\n${lines.join('\n')}`,
+      ephemeral: true,
+    });
   }
 
   if (cmd === 'giveaway' && interaction.options.getSubcommand() === 'edit') {
     const id = interaction.options.getString('giveaway_id').trim();
     const newWinners = interaction.options.getInteger('winners');
     const newPrize = interaction.options.getString('prize');
-    const addTimeRaw = interaction.options.getString('add_time');
+    const addTimeStr = interaction.options.getString('add_time');
 
     const giveaways = loadGiveaways();
     const g = giveaways.find((item) => item.id === id && item.guildId === interaction.guild.id);
@@ -1056,15 +1140,21 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: 'Giveaway not found in this server.', ephemeral: true });
     }
     if (g.ended) {
-      return interaction.reply({ content: 'Cannot edit an ended giveaway.', ephemeral: true });
+      return interaction.reply({
+        content: 'Cannot edit an already ended giveaway.',
+        ephemeral: true,
+      });
     }
 
     if (newWinners) g.winnersCount = newWinners;
-    if (newPrize) g.prize = newPrize.trim();
-    if (addTimeRaw) {
-      const extraMs = parseDuration(addTimeRaw);
-      if (!extraMs) {
-        return interaction.reply({ content: 'Invalid add_time format.', ephemeral: true });
+    if (newPrize && newPrize.trim()) g.prize = newPrize.trim();
+    if (addTimeStr) {
+      const extraMs = parseDuration(addTimeStr);
+      if (!extraMs || extraMs < 1000) {
+        return interaction.reply({
+          content: 'Invalid add_time format (use e.g. 10m, 1h).',
+          ephemeral: true,
+        });
       }
       g.endTime += extraMs;
       scheduleGiveaway(g);
@@ -1075,7 +1165,9 @@ client.on('interactionCreate', async (interaction) => {
     const channel = await interaction.guild.channels.fetch(g.channelId).catch(() => null);
     const msg = channel ? await channel.messages.fetch(g.messageId).catch(() => null) : null;
     if (msg) {
-      await msg.edit({ embeds: [buildGiveawayEmbed(g, false)] }).catch(() => null);
+      await msg
+        .edit({ embeds: [buildGiveawayEmbed(g, false)] })
+        .catch(() => null);
     }
 
     return interaction.reply({ content: `Updated giveaway \`${id}\`.`, ephemeral: true });
