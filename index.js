@@ -73,9 +73,15 @@ server.on('error', (err) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`Health check server listening on port ${PORT}`); });  function atomicWriteJson(filePath, data) { const tempPath = `${filePath}.${process.pid}.tmp`; fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8'); fs.renameSync(tempPath, filePath); }  // Safely reply to interactions without throwing on expired (10062) or already-handled (40060) interactions async function safeReply(interaction, options) { try { const payload = typeof options === 'string' ? { content: options } : { ...options }; if (payload.ephemeral) { payload.flags = MessageFlags.Ephemeral; delete payload.ephemeral; }  if (interaction.replied \vert{}\vert{} interaction.deferred) { return await interaction.followUp(payload); } return await interaction.reply(payload); } catch (err) { if (err?.code === 10062 \vert{}\vert{} err?.code === 40060) return null; console.error('safeReply error:', err); return null; } }  async function safeEditReply(interaction, options) { try { const payload = typeof options === 'string' ? { content: options } : { ...options }; return await interaction.editReply(payload); } catch (err) { if (err?.code === 10062 \vert{}\vert{} err?.code === 10008) return null; console.error('safeEditReply error:', err); return null; } }  // Check if member has the "Event Creators" role (case-insensitive) or Administrator function hasEventCreatorRole(interaction) { if (!interaction.member \vert{}\vert{} !interaction.member.roles) return false; if (interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return true; if (Array.isArray(interaction.member.roles)) { const roleMap = new Map( interaction.member.roles.map((id) => [id, interaction.guild?.roles.cache.get(id)]) ); return [...roleMap.values()].some( (role) => role && role.name.trim().toLowerCase() === EVENT_ROLE_NAME ); } return interaction.member.roles.cache.some( (role) => role.name.trim().toLowerCase() === EVENT_ROLE_NAME ); }  // Check if member has "Staff" role or higher in role hierarchy (or Administrator) function canCloseTicket(member, guild) { if (!member \vert{}\vert{} !guild) return false; if (member.permissions?.has(PermissionFlagsBits.Administrator)) return true;  const staffRole = guild.roles.cache.find( (r) => r.name.trim().toLowerCase() === STAFF_ROLE_NAME );  if (!staffRole) { return member.permissions?.has(PermissionFlagsBits.ManageChannels) \vert{}\vert{} false; }  return member.roles.highest.comparePositionTo(staffRole) >= 0; }  // ================= Streak & 100-Level System =================  // Balanced XP required to reach `level` (1..100) from `level - 1` function xpRequiredForLevel(level) { if (level <= 1) return 0; const clamped = Math.min(MAX_LEVEL, Math.max(2, level)); return Math.round(100 * Math.pow(clamped - 1, 1.35)); }  // Cumulative XP needed to reach `level` (1..100) function totalXpForLevel(level) { let sum = 0; for (let l = 2; l <= Math.min(MAX_LEVEL, level); l++) { sum += xpRequiredForLevel(l); } return sum; }  function calculateLevelFromXp(xp) { let level = 1; while (level < MAX_LEVEL && xp >= totalXpForLevel(level + 1)) { level++; } return level; }  function getDayKey(timestamp = Date.now()) { const d = new Date(timestamp); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-    d.getDate()
-  ).padStart(2, '0')}`;
+  console.log(`Health check server listening on port ${PORT}`);
+});
+
+function getDayKey(timestamp = Date.now()) {
+  const d = new Date(timestamp);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
 function loadStreakData() {
