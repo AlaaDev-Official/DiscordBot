@@ -29,7 +29,7 @@ const client = new Client({
     GatewayIntentBits.MessageContent,
   ],
 });
-// ass
+
 const GIVEAWAYS_FILE = path.join(__dirname, 'giveaways.json');
 const TICKETS_FILE = path.join(__dirname, 'tickets.json');
 const STREAK_FILE = path.join(__dirname, 'streak.json');
@@ -49,7 +49,6 @@ const activeTimers = new Map();
 const xpCooldowns = new Map();
 const streakBoardTimers = new Map();
 
-// Prevent unexpected errors from crashing the bot process
 process.on('unhandledRejection', (err) => {
   console.error('Unhandled Promise Rejection:', err);
 });
@@ -75,6 +74,97 @@ server.on('error', (err) => {
 server.listen(PORT, () => {
   console.log(`Health check server listening on port ${PORT}`);
 });
+
+function atomicWriteJson(filePath, data) {
+  const tempPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tempPath, filePath);
+}
+
+async function safeReply(interaction, options) {
+  try {
+    const payload = typeof options === 'string' ? { content: options } : { ...options };
+    if (payload.ephemeral) {
+      payload.flags = MessageFlags.Ephemeral;
+      delete payload.ephemeral;
+    }
+
+    if (interaction.replied || interaction.deferred) {
+      return await interaction.followUp(payload);
+    }
+    return await interaction.reply(payload);
+  } catch (err) {
+    if (err?.code === 10062 || err?.code === 40060) return null;
+    console.error('safeReply error:', err);
+    return null;
+  }
+}
+
+async function safeEditReply(interaction, options) {
+  try {
+    const payload = typeof options === 'string' ? { content: options } : { ...options };
+    return await interaction.editReply(payload);
+  } catch (err) {
+    if (err?.code === 10062 || err?.code === 10008) return null;
+    console.error('safeEditReply error:', err);
+    return null;
+  }
+}
+
+function hasEventCreatorRole(interaction) {
+  if (!interaction.member || !interaction.member.roles) return false;
+  if (interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return true;
+  if (Array.isArray(interaction.member.roles)) {
+    const roleMap = new Map(
+      interaction.member.roles.map((id) => [id, interaction.guild?.roles.cache.get(id)])
+    );
+    return [...roleMap.values()].some(
+      (role) => role && role.name.trim().toLowerCase() === EVENT_ROLE_NAME
+    );
+  }
+  return interaction.member.roles.cache.some(
+    (role) => role.name.trim().toLowerCase() === EVENT_ROLE_NAME
+  );
+}
+
+function canCloseTicket(member, guild) {
+  if (!member || !guild) return false;
+  if (member.permissions?.has(PermissionFlagsBits.Administrator)) return true;
+
+  const staffRole = guild.roles.cache.find(
+    (r) => r.name.trim().toLowerCase() === STAFF_ROLE_NAME
+  );
+
+  if (!staffRole) {
+    return member.permissions?.has(PermissionFlagsBits.ManageChannels) || false;
+  }
+
+  return member.roles.highest.comparePositionTo(staffRole) >= 0;
+}
+
+// ================= Streak & 100-Level System =================
+
+function xpRequiredForLevel(level) {
+  if (level <= 1) return 0;
+  const clamped = Math.min(MAX_LEVEL, Math.max(2, level));
+  return Math.round(100 * Math.pow(clamped - 1, 1.35));
+}
+
+function totalXpForLevel(level) {
+  let sum = 0;
+  for (let l = 2; l <= Math.min(MAX_LEVEL, level); l++) {
+    sum += xpRequiredForLevel(l);
+  }
+  return sum;
+}
+
+function calculateLevelFromXp(xp) {
+  let level = 1;
+  while (level < MAX_LEVEL && xp >= totalXpForLevel(level + 1)) {
+    level++;
+  }
+  return level;
+}
 
 function getDayKey(timestamp = Date.now()) {
   const d = new Date(timestamp);
@@ -174,7 +264,7 @@ function buildStreakBoardEmbed(guild, guildStore) {
             u.level >= MAX_LEVEL
               ? `لفل **100 (MAX)**`
               : `لفل **${u.level}**/${MAX_LEVEL} *(${u.xp}/${nextXp} XP)*`;
-          return `${prefix} <@${u.userId}> — 🔥 **${u.streak || 0}** ستريك | ${lvlLabel} \vert{} 💬 ${u.messages || 0}`;
+          return `${prefix} <@${u.userId}> — 🔥 **${u.streak || 0}** ستريك | ${lvlLabel} | 💬 ${u.messages || 0}`;
         })
       : ['لا يوجد تفاعل مسجل بعد. ابدأ التفاعل في السيرفر لتصعد من لفل 1 إلى 100!'];
 
@@ -470,16 +560,22 @@ function formatRemaining(endTime) {
   const secs = totalSec % 60;
 
   const parts = [];
-  if (days) parts.push(`${days}d`); if (hours) parts.push(`${hours}h`);
-  if (mins) parts.push(`${mins}m`); if (secs \vert{}\vert{} parts.length === 0) parts.push(`${secs}s`);
+  if (days) parts.push(`${days}d`);
+  if (hours) parts.push(`${hours}h`);
+  if (mins) parts.push(`${mins}m`);
+  if (secs || parts.length === 0) parts.push(`${secs}s`);
   return parts.join(' ');
 }
 
 function buildGiveawayEmbed(g, ended = false, winners = []) {
   const emoji = g.emoji || '🎉';
   const embed = new EmbedBuilder()
-    .setTitle(`${emoji}${g.isDrop ? 'DROP: ' : ''}${g.prize}`) .setColor(ended ? 0x2b2d31 : 0x5865f2) .setFooter({ text: ended ? `ID: ${g.id} • Ended at`
-        : `ID: ${g.id} •${g.winnersCount} winner(s) • Ends`,
+    .setTitle(`${emoji} ${g.isDrop ? 'DROP: ' : ''}${g.prize}`)
+    .setColor(ended ? 0x2b2d31 : 0x5865f2)
+    .setFooter({
+      text: ended
+        ? `ID: ${g.id} • Ended at`
+        : `ID: ${g.id} • ${g.winnersCount} winner(s) • Ends`,
       iconURL: client.user?.displayAvatarURL(),
     })
     .setTimestamp(ended ? Date.now() : g.endTime);
@@ -493,7 +589,9 @@ function buildGiveawayEmbed(g, ended = false, winners = []) {
     );
   } else {
     const winnerText =
-      winners.length > 0 ? winners.map((id) => `<@${id}>`).join(', ') : 'No valid entries.'; embed.setDescription( `**Winner(s):** ${winnerText}\n` +
+      winners.length > 0 ? winners.map((id) => `<@${id}>`).join(', ') : 'No valid entries.';
+    embed.setDescription(
+      `**Winner(s):** ${winnerText}\n` +
         `**Hosted by:** <@${g.hostId}>`
     );
   }
@@ -558,7 +656,10 @@ async function finishGiveaway(giveawayId, isReroll = false) {
 
     if (channel && channel.isTextBased()) {
       if (winners.length > 0) {
-        const mentions = winners.map((id) => `<@${id}>`).join(', '); await channel .send( `Congratulations, ${mentions}! You won ${g.emoji || '🎉'} **${g.prize}** in <#${g.channelId}>!`
+        const mentions = winners.map((id) => `<@${id}>`).join(', ');
+        await channel
+          .send(
+            `Congratulations, ${mentions}! You won ${g.emoji || '🎉'} **${g.prize}** in <#${g.channelId}>!`
           )
           .catch(() => null);
       } else {
@@ -638,7 +739,6 @@ async function createGiveawayRecord({
   return record;
 }
 
-// Slash commands definition
 const commands = [
   new SlashCommandBuilder()
     .setName('ping')
@@ -840,7 +940,6 @@ client.once('clientReady', async () => {
   }
 });
 
-// Track newly joined members automatically
 client.on('guildMemberAdd', async (member) => {
   if (!member.guild || member.user?.bot) return;
   const data = loadStreakData();
@@ -852,7 +951,6 @@ client.on('guildMemberAdd', async (member) => {
   scheduleStreakBoardUpdate(member.guild);
 });
 
-// Track reaction activity for streak/XP
 client.on('messageReactionAdd', async (reaction, user) => {
   if (user.bot || !reaction.message.guild) return;
   const cooldownKey = `rx:${reaction.message.guild.id}:${user.id}`;
@@ -866,7 +964,6 @@ client.on('messageReactionAdd', async (reaction, user) => {
   });
 });
 
-// Message replies, streak/XP tracking & auto-ban + delete in #لا-ترسل
 client.on('messageCreate', async (message) => {
   if (message.author.bot || !message.guild) return;
 
@@ -898,13 +995,22 @@ client.on('messageCreate', async (message) => {
     return;
   }
 
-  // Balanced XP on message with cooldown
-  const cooldownKey = `msg:${message.guild.id}:${message.author.id}`; const last = xpCooldowns.get(cooldownKey) \vert{}\vert{} 0; if (Date.now() - last >= XP_COOLDOWN_MS) { xpCooldowns.set(cooldownKey, Date.now()); const result = await recordMemberActivity(message.guild, message.author, { xpGain: 15, countMessage: true, }); if (result && result.leveledUp) { await message.channel .send( `🎉 مبروك <@${message.author.id}>! وصلت إلى **اللفل ${result.newLevel}** 🔥 (ستريك حالي: **${result.record.streak}**)`
+  const cooldownKey = `msg:${message.guild.id}:${message.author.id}`;
+  const last = xpCooldowns.get(cooldownKey) || 0;
+  if (Date.now() - last >= XP_COOLDOWN_MS) {
+    xpCooldowns.set(cooldownKey, Date.now());
+    const result = await recordMemberActivity(message.guild, message.author, {
+      xpGain: 15,
+      countMessage: true,
+    });
+    if (result && result.leveledUp) {
+      await message.channel
+        .send(
+          `🎉 مبروك <@${message.author.id}>! وصلت إلى **اللفل ${result.newLevel}** 🔥 (ستريك حالي: **${result.record.streak}**)`
         )
         .catch(() => null);
     }
   } else {
-    // Still count message & update last active day without farming XP
     const data = loadStreakData();
     if (!data.guilds[message.guild.id]) {
       data.guilds[message.guild.id] = { boardMessageId: null, users: {} };
@@ -931,7 +1037,6 @@ client.on('messageCreate', async (message) => {
   }
 });
 
-// Buttons, modals, and slash command handler
 client.on('interactionCreate', async (interaction) => {
   try {
     if (interaction.isButton() && interaction.guild) {
@@ -945,7 +1050,67 @@ client.on('interactionCreate', async (interaction) => {
             .catch(() => null);
           if (existingCh) {
             return safeReply(interaction, {
-              content: `You already have an open ticket: <#${existingCh.id}>`, ephemeral: true, }); } }  const staffRole = interaction.guild.roles.cache.find( (r) => r.name.trim().toLowerCase() === STAFF_ROLE_NAME );  const safeUsername = interaction.user.username .toLowerCase() .replace(/[^a-z0-9-_]/g, '') .slice(0, 20) \vert{}\vert{} 'user';  const permissionOverwrites = [ { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel], }, { id: interaction.user.id, allow: [ PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles, ], }, { id: client.user.id, allow: [ PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory, ], }, ];  if (staffRole) { permissionOverwrites.push({ id: staffRole.id, allow: [ PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageMessages, ], }); }  const category = await getOrCreateTicketsCategory( interaction.guild, permissionOverwrites );  const ticketChannel = await interaction.guild.channels .create({ name: `ticket-${safeUsername}`,
+              content: `You already have an open ticket: <#${existingCh.id}>`,
+              ephemeral: true,
+            });
+          }
+        }
+
+        const staffRole = interaction.guild.roles.cache.find(
+          (r) => r.name.trim().toLowerCase() === STAFF_ROLE_NAME
+        );
+
+        const safeUsername =
+          interaction.user.username
+            .toLowerCase()
+            .replace(/[^a-z0-9-_]/g, '')
+            .slice(0, 20) || 'user';
+
+        const permissionOverwrites = [
+          {
+            id: interaction.guild.roles.everyone.id,
+            deny: [PermissionFlagsBits.ViewChannel],
+          },
+          {
+            id: interaction.user.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+              PermissionFlagsBits.AttachFiles,
+            ],
+          },
+          {
+            id: client.user.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ManageChannels,
+              PermissionFlagsBits.ReadMessageHistory,
+            ],
+          },
+        ];
+
+        if (staffRole) {
+          permissionOverwrites.push({
+            id: staffRole.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+              PermissionFlagsBits.ManageMessages,
+            ],
+          });
+        }
+
+        const category = await getOrCreateTicketsCategory(
+          interaction.guild,
+          permissionOverwrites
+        );
+
+        const ticketChannel = await interaction.guild.channels
+          .create({
+            name: `ticket-${safeUsername}`,
             type: ChannelType.GuildText,
             parent: category ? category.id : null,
             permissionOverwrites,
@@ -977,19 +1142,85 @@ client.on('interactionCreate', async (interaction) => {
           .setTitle('🎫 Ticket Opened')
           .setColor(0x5865f2)
           .setDescription(
-            `Welcome <@${interaction.user.id}>!\n` + 'Please explain your request clearly (محادثة علاء، تقديم إدارة، حل مشكلة معينة، إلخ).\n\n' + 'Only **Staff** or higher can close this ticket.' );  await ticketChannel .send({ content: staffRole ? `<@${interaction.user.id}> <@&${staffRole.id}>` : `<@${interaction.user.id}>`,
+            `Welcome <@${interaction.user.id}>!\n` +
+              'Please explain your request clearly (محادثة علاء، تقديم إدارة، حل مشكلة معينة، إلخ).\n\n' +
+              'Only **Staff** or higher can close this ticket.'
+          );
+
+        await ticketChannel
+          .send({
+            content: staffRole
+              ? `<@${interaction.user.id}> <@&${staffRole.id}>`
+              : `<@${interaction.user.id}>`,
             embeds: [welcomeEmbed],
             components: [row],
           })
           .catch(() => null);
 
         return safeReply(interaction, {
-          content: `Your ticket has been created: <#${ticketChannel.id}>`, ephemeral: true, }); }  if (interaction.customId === 'ticket_close') { const member = interaction.member \vert{}\vert{} (await interaction.guild.members.fetch(interaction.user.id).catch(() => null));  if (!canCloseTicket(member, interaction.guild)) { return safeReply(interaction, { content: 'Only staff members with the **Staff** role or higher can close this ticket.', ephemeral: true, }); }  const ticketsData = loadTicketsData(); for (const [userId, chId] of Object.entries(ticketsData.openTickets)) { if (chId === interaction.channel.id) { delete ticketsData.openTickets[userId]; } } saveTicketsData(ticketsData);  await safeReply(interaction, 'Closing this ticket in 3 seconds...'); const targetChannel = interaction.channel; setTimeout(() => { targetChannel.delete().catch(() => null); }, 3000); return; } }  // Modal submit for /msg if (interaction.isModalSubmit() && interaction.customId.startsWith('msg_modal:')) { const channelId = interaction.customId.split(':')[1] \vert{}\vert{} interaction.channelId; const targetChannel = await interaction.guild.channels.fetch(channelId).catch(() => null);  if (!targetChannel \vert{}\vert{} !targetChannel.isTextBased()) { return safeReply(interaction, { content: 'الروم المحدد غير صالح.', ephemeral: true, }); }  const messageText = interaction.fields.getTextInputValue('msg_content').trim(); if (!messageText) { return safeReply(interaction, { content: 'لا يمكن إرسال رسالة فارغة.', ephemeral: true, }); }  await targetChannel.send({ content: messageText }).catch((err) => { console.error('Failed to send /msg:', err); });  return safeReply(interaction, { content: `تم إرسال رسالتك إلى <#${targetChannel.id}> ✅`,
+          content: `Your ticket has been created: <#${ticketChannel.id}>`,
+          ephemeral: true,
+        });
+      }
+
+      if (interaction.customId === 'ticket_close') {
+        const member =
+          interaction.member ||
+          (await interaction.guild.members.fetch(interaction.user.id).catch(() => null));
+
+        if (!canCloseTicket(member, interaction.guild)) {
+          return safeReply(interaction, {
+            content: 'Only staff members with the **Staff** role or higher can close this ticket.',
+            ephemeral: true,
+          });
+        }
+
+        const ticketsData = loadTicketsData();
+        for (const [userId, chId] of Object.entries(ticketsData.openTickets)) {
+          if (chId === interaction.channel.id) {
+            delete ticketsData.openTickets[userId];
+          }
+        }
+        saveTicketsData(ticketsData);
+
+        await safeReply(interaction, 'Closing this ticket in 3 seconds...');
+        const targetChannel = interaction.channel;
+        setTimeout(() => {
+          targetChannel.delete().catch(() => null);
+        }, 3000);
+        return;
+      }
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('msg_modal:')) {
+      const channelId = interaction.customId.split(':')[1] || interaction.channelId;
+      const targetChannel = await interaction.guild.channels.fetch(channelId).catch(() => null);
+
+      if (!targetChannel || !targetChannel.isTextBased()) {
+        return safeReply(interaction, {
+          content: 'الروم المحدد غير صالح.',
+          ephemeral: true,
+        });
+      }
+
+      const messageText = interaction.fields.getTextInputValue('msg_content').trim();
+      if (!messageText) {
+        return safeReply(interaction, {
+          content: 'لا يمكن إرسال رسالة فارغة.',
+          ephemeral: true,
+        });
+      }
+
+      await targetChannel.send({ content: messageText }).catch((err) => {
+        console.error('Failed to send /msg:', err);
+      });
+
+      return safeReply(interaction, {
+        content: `تم إرسال رسالتك إلى <#${targetChannel.id}> ✅`,
         ephemeral: true,
       });
     }
 
-    // Modal submit for /gcreate
     if (interaction.isModalSubmit() && interaction.customId.startsWith('gcreate_modal:')) {
       if (!hasEventCreatorRole(interaction)) {
         return safeReply(interaction, {
@@ -1064,7 +1295,45 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'msg') {
       const targetChannel = interaction.options.getChannel('channel') || interaction.channel;
       const modal = new ModalBuilder()
-        .setCustomId(`msg_modal:${targetChannel.id}`) .setTitle('إرسال رسالة عبر البوت');  const msgInput = new TextInputBuilder() .setCustomId('msg_content') .setLabel('اكتب الرسالة التي تريد إرسالها') .setStyle(TextInputStyle.Paragraph) .setPlaceholder('اكتب رسالتك هنا...') .setMaxLength(2000) .setRequired(true);  modal.addComponents(new ActionRowBuilder().addComponents(msgInput)); return await interaction.showModal(modal); }  if (cmd === 'streak') { const targetUser = interaction.options.getUser('user') \vert{}\vert{} interaction.user; const data = loadStreakData(); if (!data.guilds[interaction.guild.id]) { data.guilds[interaction.guild.id] = { boardMessageId: null, users: {} }; } const rec = ensureMemberStreakRecord( data.guilds[interaction.guild.id], targetUser.id, targetUser.username ); saveStreakData(data);  const level = calculateLevelFromXp(rec.xp \vert{}\vert{} 0); const currentFloor = totalXpForLevel(level); const nextCeiling = level >= MAX_LEVEL ? totalXpForLevel(MAX_LEVEL) : totalXpForLevel(level + 1); const progressText = level >= MAX_LEVEL ? 'وصلت للحد الأقصى (لفل 100)!' : `${rec.xp || 0} / ${nextCeiling} XP (متبقي ${Math.max(0, nextCeiling - (rec.xp || 0))} XP للفل ${level + 1})`;  const embed = new EmbedBuilder() .setTitle(`🔥 إحصائيات ${targetUser.username}`)
+        .setCustomId(`msg_modal:${targetChannel.id}`)
+        .setTitle('إرسال رسالة عبر البوت');
+
+      const msgInput = new TextInputBuilder()
+        .setCustomId('msg_content')
+        .setLabel('اكتب الرسالة التي تريد إرسالها')
+        .setStyle(TextInputStyle.Paragraph)
+        .setPlaceholder('اكتب رسالتك هنا...')
+        .setMaxLength(2000)
+        .setRequired(true);
+
+      modal.addComponents(new ActionRowBuilder().addComponents(msgInput));
+      return await interaction.showModal(modal);
+    }
+
+    if (cmd === 'streak') {
+      const targetUser = interaction.options.getUser('user') || interaction.user;
+      const data = loadStreakData();
+      if (!data.guilds[interaction.guild.id]) {
+        data.guilds[interaction.guild.id] = { boardMessageId: null, users: {} };
+      }
+      const rec = ensureMemberStreakRecord(
+        data.guilds[interaction.guild.id],
+        targetUser.id,
+        targetUser.username
+      );
+      saveStreakData(data);
+
+      const level = calculateLevelFromXp(rec.xp || 0);
+      const currentFloor = totalXpForLevel(level);
+      const nextCeiling =
+        level >= MAX_LEVEL ? totalXpForLevel(MAX_LEVEL) : totalXpForLevel(level + 1);
+      const progressText =
+        level >= MAX_LEVEL
+          ? 'وصلت للحد الأقصى (لفل 100)!'
+          : `${rec.xp || 0} / ${nextCeiling} XP (متبقي ${Math.max(0, nextCeiling - (rec.xp || 0))} XP للفل ${level + 1})`;
+
+      const embed = new EmbedBuilder()
+        .setTitle(`🔥 إحصائيات ${targetUser.username}`)
         .setColor(0xff6b00)
         .addFields(
           { name: 'الستريك الحالي', value: `🔥 **${rec.streak || 0}** يوم`, inline: true },
@@ -1124,7 +1393,6 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // Moderation commands
     if (cmd === 'kick' || cmd === 'ban' || cmd === 'timeout') {
       const targetUser = interaction.options.getUser('user');
       const member = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
@@ -1175,4 +1443,191 @@ client.on('interactionCreate', async (interaction) => {
         }
         await member.timeout(durationMs, `Timed out by ${interaction.user.tag}`);
         return safeReply(interaction, {
-          content: `Timed out **${target
+          content: `Timed out **${targetUser.tag}** for **${durationStr}**.`,
+        });
+      }
+    }
+
+    if (cmd === 'gcreate') {
+      const channel = interaction.options.getChannel('channel') || interaction.channel;
+      if (!channel || !channel.isTextBased()) {
+        return safeReply(interaction, { content: 'Invalid channel.', ephemeral: true });
+      }
+
+      const modal = new ModalBuilder()
+        .setCustomId(`gcreate_modal:${channel.id}`)
+        .setTitle('Create Giveaway');
+
+      const durationInput = new TextInputBuilder()
+        .setCustomId('duration')
+        .setLabel('Duration (e.g. 10m, 2h, 1d)')
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true);
+
+      const winnersInput = new TextInputBuilder()
+        .setCustomId('winners')
+        .setLabel('Number of Winners')
+        .setStyle(TextInputStyle.Short)
+        .setValue('1')
+        .setRequired(true);
+
+      const prizeInput = new TextInputBuilder()
+        .setCustomId('prize')
+        .setLabel('Prize')
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true);
+
+      const emojiInput = new TextInputBuilder()
+        .setCustomId('emoji')
+        .setLabel('Emoji (optional, default 🎉)')
+        .setStyle(TextInputStyle.Short)
+        .setValue('🎉')
+        .setRequired(false);
+
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(durationInput),
+        new ActionRowBuilder().addComponents(winnersInput),
+        new ActionRowBuilder().addComponents(prizeInput),
+        new ActionRowBuilder().addComponents(emojiInput)
+      );
+
+      return await interaction.showModal(modal);
+    }
+
+    if (cmd === 'gstart' || cmd === 'gdrop') {
+      const timeRaw = interaction.options.getString('time');
+      const winnersCount = interaction.options.getInteger('winners');
+      const prize = interaction.options.getString('prize').trim();
+      const channel = interaction.options.getChannel('channel') || interaction.channel;
+      const emoji = interaction.options.getString('emoji') || '🎉';
+
+      const durationMs = parseDuration(timeRaw);
+      if (!durationMs || durationMs < 1000) {
+        return safeReply(interaction, {
+          content: 'Invalid duration. Use formats like `30s`, `10m`, `2h`, or `1d`.',
+          ephemeral: true,
+        });
+      }
+
+      if (!channel || !channel.isTextBased()) {
+        return safeReply(interaction, { content: 'Invalid target channel.', ephemeral: true });
+      }
+
+      const record = await createGiveawayRecord({
+        guild: interaction.guild,
+        channel,
+        hostId: interaction.user.id,
+        durationMs,
+        winnersCount,
+        prize,
+        emoji,
+        isDrop: cmd === 'gdrop',
+      });
+
+      return safeReply(interaction, {
+        content: `Giveaway started in <#${channel.id}>! ID: \`${record.id}\``,
+        ephemeral: true,
+      });
+    }
+
+    if (cmd === 'gend') {
+      const id = interaction.options.getString('giveaway_id').trim();
+      const res = await finishGiveaway(id, false);
+      return safeReply(interaction, {
+        content: res.ok ? `Ended giveaway \`${id}\`.` : res.message,
+        ephemeral: true,
+      });
+    }
+
+    if (cmd === 'greroll') {
+      const id = interaction.options.getString('giveaway_id').trim();
+      const res = await finishGiveaway(id, true);
+      return safeReply(interaction, {
+        content: res.ok ? `Rerolled giveaway \`${id}\`.` : res.message,
+        ephemeral: true,
+      });
+    }
+
+    if (cmd === 'gdelete') {
+      const id = interaction.options.getString('giveaway_id').trim();
+      const giveaways = loadGiveaways();
+      const idx = giveaways.findIndex((g) => g.id === id);
+      if (idx === -1) {
+        return safeReply(interaction, { content: 'Giveaway not found.', ephemeral: true });
+      }
+
+      const g = giveaways[idx];
+      if (activeTimers.has(id)) {
+        clearTimeout(activeTimers.get(id));
+        activeTimers.delete(id);
+      }
+
+      const ch = await interaction.guild.channels.fetch(g.channelId).catch(() => null);
+      const msg = ch ? await ch.messages.fetch(g.messageId).catch(() => null) : null;
+      if (msg) await msg.delete().catch(() => null);
+
+      giveaways.splice(idx, 1);
+      saveGiveaways(giveaways);
+
+      return safeReply(interaction, { content: `Deleted giveaway \`${id}\`.`, ephemeral: true });
+    }
+
+    if (cmd === 'glist') {
+      const giveaways = loadGiveaways().filter(
+        (g) => g.guildId === interaction.guild.id && !g.ended
+      );
+      if (giveaways.length === 0) {
+        return safeReply(interaction, {
+          content: 'No active giveaways in this server.',
+          ephemeral: true,
+        });
+      }
+
+      const lines = giveaways.map(
+        (g) =>
+          `• **${g.prize}** — ID: \`${g.id}\` in <#${g.channelId}> (ends <t:${Math.floor(
+            g.endTime / 1000
+          )}:R>)`
+      );
+      return safeReply(interaction, { content: lines.join('\n'), ephemeral: true });
+    }
+
+    if (cmd === 'giveaway' && interaction.options.getSubcommand() === 'edit') {
+      const id = interaction.options.getString('giveaway_id').trim();
+      const newWinners = interaction.options.getInteger('winners');
+      const newPrize = interaction.options.getString('prize');
+      const addTimeRaw = interaction.options.getString('add_time');
+
+      const giveaways = loadGiveaways();
+      const g = giveaways.find((item) => item.id === id);
+      if (!g) {
+        return safeReply(interaction, { content: 'Giveaway not found.', ephemeral: true });
+      }
+
+      if (newWinners) g.winnersCount = newWinners;
+      if (newPrize) g.prize = newPrize.trim();
+      if (addTimeRaw) {
+        const extraMs = parseDuration(addTimeRaw);
+        if (!extraMs || extraMs < 1000) {
+          return safeReply(interaction, { content: 'Invalid add_time format.', ephemeral: true });
+        }
+        g.endTime = Math.max(g.endTime, Date.now()) + extraMs;
+        if (!g.ended) scheduleGiveaway(g);
+      }
+
+      saveGiveaways(giveaways);
+
+      const ch = await interaction.guild.channels.fetch(g.channelId).catch(() => null);
+      const msg = ch ? await ch.messages.fetch(g.messageId).catch(() => null) : null;
+      if (msg && !g.ended) {
+        await msg.edit({ embeds: [buildGiveawayEmbed(g, false)] }).catch(() => null);
+      }
+
+      return safeReply(interaction, { content: `Updated giveaway \`${id}\`.`, ephemeral: true });
+    }
+  } catch (err) {
+    console.error('interactionCreate error:', err);
+  }
+});
+
+client.login(process.env.DISCORD_TOKEN);
