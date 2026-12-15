@@ -174,6 +174,27 @@ function getDayKey(timestamp = Date.now()) {
   return `${year}-${month}-${day}`;
 }
 
+function resolveCuteEmoji(guild) {
+  const custom = guild?.emojis?.cache?.find(
+    (e) => e.name && e.name.toLowerCase() === 'alaathecute'
+  );
+  return custom ? custom.toString() : ':AlaatheCute:';
+}
+
+async function sendStreakMilestoneMessage(guild, userId, streakDays) {
+  if (!guild) return;
+  const streakChannel = guild.channels.cache.find(
+    (ch) => ch.type === ChannelType.GuildText && ch.name.trim() === STREAK_CHANNEL_NAME
+  );
+  if (!streakChannel) return;
+
+  const cuteEmoji = resolveCuteEmoji(guild);
+  const text = `مبروك <@${userId}>! وصلت الى ${streakDays} يوم ستريك متواصل في سيرفر ${guild.name} استمر على هذا الشكل ${cuteEmoji}`;
+  await streakChannel.send({ content: text }).catch((err) => {
+    console.error('Failed to send streak milestone message:', err);
+  });
+}
+
 function loadStreakData() {
   if (!fs.existsSync(STREAK_FILE)) {
     return { guilds: {} };
@@ -207,10 +228,14 @@ function ensureMemberStreakRecord(guildStore, userId, username = 'Member', now =
       messages: 0,
       lastActiveAt: null,
       lastStreakDay: null,
+      lastAnnouncedStreak: 0,
       joinedAt: now,
     };
-  } else if (username) {
-    guildStore.users[userId].username = username;
+  } else {
+    if (username) guildStore.users[userId].username = username;
+    if (typeof guildStore.users[userId].lastAnnouncedStreak !== 'number') {
+      guildStore.users[userId].lastAnnouncedStreak = 0;
+    }
   }
   return guildStore.users[userId];
 }
@@ -342,10 +367,12 @@ async function recordMemberActivity(guild, user, { xpGain = 15, countMessage = t
   const record = ensureMemberStreakRecord(guildStore, user.id, user.username, now);
 
   const prevLevel = calculateLevelFromXp(record.xp || 0);
+  let streakIncreased = false;
 
   if (!record.lastStreakDay) {
     record.streak = 1;
     record.lastStreakDay = todayKey;
+    streakIncreased = true;
   } else if (record.lastStreakDay === todayKey) {
     // Already counted streak today
   } else if (
@@ -354,9 +381,12 @@ async function recordMemberActivity(guild, user, { xpGain = 15, countMessage = t
   ) {
     record.streak = (record.streak || 0) + 1;
     record.lastStreakDay = todayKey;
+    streakIncreased = true;
   } else {
     record.streak = 1;
     record.lastStreakDay = todayKey;
+    record.lastAnnouncedStreak = 0;
+    streakIncreased = true;
   }
 
   if ((record.streak || 0) > (record.bestStreak || 0)) {
@@ -373,8 +403,21 @@ async function recordMemberActivity(guild, user, { xpGain = 15, countMessage = t
   const newLevel = calculateLevelFromXp(record.xp);
   record.level = newLevel;
 
+  const shouldAnnounceStreak =
+    streakIncreased &&
+    record.streak > 0 &&
+    record.lastAnnouncedStreak !== record.streak;
+
+  if (shouldAnnounceStreak) {
+    record.lastAnnouncedStreak = record.streak;
+  }
+
   saveStreakData(data);
   scheduleStreakBoardUpdate(guild);
+
+  if (shouldAnnounceStreak) {
+    await sendStreakMilestoneMessage(guild, user.id, record.streak);
+  }
 
   return {
     record,
@@ -745,8 +788,8 @@ const commands = [
     .setDescription('Check bot latency and API ping'),
 
   new SlashCommandBuilder()
-    .setName('msg')
-    .setDescription('Open a modal to send a message as the bot')
+    .setName('msgasbot')
+    .setDescription('Open a modal to send a message directly as the bot')
     .addChannelOption((opt) =>
       opt
         .setName('channel')
@@ -1192,7 +1235,7 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
-    if (interaction.isModalSubmit() && interaction.customId.startsWith('msg_modal:')) {
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('msgasbot_modal:')) {
       const channelId = interaction.customId.split(':')[1] || interaction.channelId;
       const targetChannel = await interaction.guild.channels.fetch(channelId).catch(() => null);
 
@@ -1212,11 +1255,11 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       await targetChannel.send({ content: messageText }).catch((err) => {
-        console.error('Failed to send /msg:', err);
+        console.error('Failed to send /msgasbot:', err);
       });
 
       return safeReply(interaction, {
-        content: `تم إرسال رسالتك إلى <#${targetChannel.id}> ✅`,
+        content: `تم إرسال رسالتك بحساب البوت إلى <#${targetChannel.id}> ✅`,
         ephemeral: true,
       });
     }
@@ -1292,15 +1335,15 @@ client.on('interactionCreate', async (interaction) => {
       );
     }
 
-    if (cmd === 'msg') {
+    if (cmd === 'msgasbot') {
       const targetChannel = interaction.options.getChannel('channel') || interaction.channel;
       const modal = new ModalBuilder()
-        .setCustomId(`msg_modal:${targetChannel.id}`)
-        .setTitle('إرسال رسالة عبر البوت');
+        .setCustomId(`msgasbot_modal:${targetChannel.id}`)
+        .setTitle('إرسال رسالة بحساب البوت');
 
       const msgInput = new TextInputBuilder()
         .setCustomId('msg_content')
-        .setLabel('اكتب الرسالة التي تريد إرسالها')
+        .setLabel('اكتب الرسالة التي سيبعثها البوت')
         .setStyle(TextInputStyle.Paragraph)
         .setPlaceholder('اكتب رسالتك هنا...')
         .setMaxLength(2000)
