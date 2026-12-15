@@ -29,7 +29,7 @@ const client = new Client({
     GatewayIntentBits.MessageContent,
   ],
 });
-
+// ass
 const GIVEAWAYS_FILE = path.join(__dirname, 'giveaways.json');
 const TICKETS_FILE = path.join(__dirname, 'tickets.json');
 const STREAK_FILE = path.join(__dirname, 'streak.json');
