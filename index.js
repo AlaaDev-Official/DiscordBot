@@ -1133,6 +1133,17 @@ client.on('messageReactionAdd', async (reaction, user) => {
 client.on('messageCreate', async (message) => {
   if (message.author.bot || !message.guild) return;
 
+  // رد تلقائي عند منشن البوت
+  const isMentioned =
+    message.mentions.has(client.user.id) ||
+    new RegExp(`^<@!?${client.user.id}>`).test(message.content.trim());
+
+  if (isMentioned) {
+    await message
+      .reply(`أهلاً بك <@${message.author.id}>! كيف أقدر أساعدك؟`)
+      .catch((err) => console.error('Mention reply error:', err));
+  }
+
   if (message.channel.name === 'لا-ترسل') {
     await message.delete().catch((err) => {
       console.error('Message delete error:', err);
