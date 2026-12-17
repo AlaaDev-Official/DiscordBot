@@ -34,7 +34,7 @@ const client = new Client({
 // يقرأ GEMINI_API_KEY من .env تلقائياً (أو يأخذ القيمة الممررة كاحتياط)
 const geminiApiKey =
   process.env.GEMINI_API_KEY ||
-  'AQ.Ab8RN6IYZNBHVvZJKTydcowqwYQ-lWJPINMi-96UGtDGwuqaQA';
+  'AQ.Ab8RN6K5n1JOYg3sElirV3F55Evd5NTivF0foaoPgpnU9TgTGA';
 const ai = new GoogleGenAI({ apiKey: geminiApiKey });
 
 const GIVEAWAYS_FILE = path.join(__dirname, 'giveaways.json');
@@ -224,7 +224,7 @@ async function askGeminiForMessage(message) {
     : `سؤال المستخدم (${message.author.username}):\n${userPrompt}`;
 
   const response = await ai.models.generateContent({
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.5-flash-lite',
     contents: finalContents,
     config: {
       systemInstruction:
