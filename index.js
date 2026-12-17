@@ -30,8 +30,8 @@ const client = new Client({
 });
 
 const routerApiKey = process.env.ROUTER_API_KEY;
-const routerBaseUrl = (process.env.ROUTER_BASE_URL || '').replace(/\/+$/, '');
-const routerModel = process.env.ROUTER_MODEL || 'gpt-4o-mini';
+const routerBaseUrl = (process.env.ROUTER_BASE_URL || 'https://agentrouter.org/v1').replace(/\/+$/, '');
+const routerModel = process.env.ROUTER_MODEL || 'deepseek-v4.1-flash';
 
 const GIVEAWAYS_FILE = path.join(__dirname, 'giveaways.json');
 const TICKETS_FILE = path.join(__dirname, 'tickets.json');
@@ -49,6 +49,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const STREAK_GRACE_MS = 48 * 60 * 60 * 1000;
 const XP_COOLDOWN_MS = 15 * 1000;
 const AI_COOLDOWN_MS = 6 * 1000;
+const AI_TIMEOUT_MS = 20 * 1000;
 
 const activeTimers = new Map();
 const xpCooldowns = new Map();
@@ -157,9 +158,9 @@ function canCloseTicket(member, guild) {
   return member.roles.highest.comparePositionTo(staffRole) >= 0;
 }
 
-// ================= AI Router Helper =================
+// ================= Router Helper =================
 
-async function askGeminiForMessage(message) {
+async function askRouterForMessage(message) {
   if (!routerApiKey || !routerBaseUrl) {
     return 'إعدادات الراوتر غير مضبوطة في Fly.io Secrets (تحقق من ROUTER_API_KEY و ROUTER_BASE_URL).';
   }
@@ -181,12 +182,12 @@ async function askGeminiForMessage(message) {
         refMsg.embeds?.[0]?.title?.trim() ||
         '';
       if (refBody) {
-        referencedText = refBody.slice(0, 1200);
+        referencedText = refBody.slice(0, 800);
       }
     }
   }
 
-  const userPrompt = cleanedContent || (referencedText ? 'اشرح أو رد على هذه الرسالة.' : '');
+  const userPrompt = cleanedContent || (referencedText ? 'اشرح أو رد باختصار على هذه الرسالة.' : '');
   if (!userPrompt && !referencedText) {
     return 'أهلاً بك يا مولاي السلطان، اكتب سؤالك وسأجيبك فوراً.';
   }
@@ -195,18 +196,24 @@ async function askGeminiForMessage(message) {
     ? `الرسالة المرجعية:\n"""\n${referencedText}\n"""\n\nطلب المستخدم (${message.author.username}):\n${userPrompt}`
     : `سؤال المستخدم (${message.author.username}):\n${userPrompt}`;
 
-  const endpoint = routerBaseUrl.endsWith('/v1')
-    ? `${routerBaseUrl}/chat/completions`
-    : `${routerBaseUrl}/v1/chat/completions`;
+  let endpoint = `${routerBaseUrl}/v1/chat/completions`;
+  if (routerBaseUrl.endsWith('/chat/completions')) {
+    endpoint = routerBaseUrl;
+  } else if (routerBaseUrl.endsWith('/v1')) {
+    endpoint = `${routerBaseUrl}/chat/completions`;
+  }
 
   const res = await fetch(endpoint, {
     method: 'POST',
+    signal: AbortSignal.timeout(AI_TIMEOUT_MS),
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${routerApiKey}`,
     },
     body: JSON.stringify({
       model: routerModel,
+      max_tokens: 450,
+      temperature: 0.6,
       messages: [
         {
           role: 'system',
@@ -1234,10 +1241,10 @@ client.on('messageCreate', async (message) => {
   await message.channel.sendTyping().catch(() => null);
 
   try {
-    const aiReply = await askGeminiForMessage(message);
-    await sendLongReply(message, aiReply);
+    const routerReply = await askRouterForMessage(message);
+    await sendLongReply(message, routerReply);
   } catch (err) {
-    console.error('AI Router reply error:', err);
+    console.error('Router reply error:', err);
     await message
       .reply({
         content: 'تعذر الحصول على رد حالياً، حاول مرة أخرى بعد قليل.',
