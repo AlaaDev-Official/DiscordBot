@@ -1,6 +1,8 @@
+require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const { GoogleGenAI } = require('@google/genai');
 const {
   Client,
   GatewayIntentBits,
@@ -29,9 +31,11 @@ const client = new Client({
   ],
 });
 
-const routerApiKey = process.env.ROUTER_API_KEY;
-const routerBaseUrl = (process.env.ROUTER_BASE_URL || 'https://agentrouter.org/v1').replace(/\/+$/, '');
-const routerModel = process.env.ROUTER_MODEL || 'deepseek-v4.1-flash';
+// يقرأ GEMINI_API_KEY من .env تلقائياً (أو يأخذ القيمة الممررة كاحتياط)
+const geminiApiKey =
+  process.env.GEMINI_API_KEY ||
+  'AQ.Ab8RN6IYZNBHVvZJKTydcowqwYQ-lWJPINMi-96UGtDGwuqaQA';
+const ai = new GoogleGenAI({ apiKey: geminiApiKey });
 
 const GIVEAWAYS_FILE = path.join(__dirname, 'giveaways.json');
 const TICKETS_FILE = path.join(__dirname, 'tickets.json');
@@ -49,7 +53,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const STREAK_GRACE_MS = 48 * 60 * 60 * 1000;
 const XP_COOLDOWN_MS = 15 * 1000;
 const AI_COOLDOWN_MS = 6 * 1000;
-const AI_TIMEOUT_MS = 20 * 1000;
 
 const activeTimers = new Map();
 const xpCooldowns = new Map();
@@ -158,13 +161,9 @@ function canCloseTicket(member, guild) {
   return member.roles.highest.comparePositionTo(staffRole) >= 0;
 }
 
-// ================= Router Helper =================
+// ================= Gemini AI Helper =================
 
-async function askRouterForMessage(message) {
-  if (!routerApiKey || !routerBaseUrl) {
-    return 'إعدادات الراوتر غير مضبوطة في Fly.io Secrets (تحقق من ROUTER_API_KEY و ROUTER_BASE_URL).';
-  }
-
+async function askGeminiForMessage(message) {
   const botId = client.user?.id;
   const cleanedContent = message.content
     .replace(new RegExp(`<@!?${botId}>`, 'g'), '')
@@ -182,60 +181,30 @@ async function askRouterForMessage(message) {
         refMsg.embeds?.[0]?.title?.trim() ||
         '';
       if (refBody) {
-        referencedText = refBody.slice(0, 800);
+        referencedText = refBody.slice(0, 1200);
       }
     }
   }
 
-  const userPrompt = cleanedContent || (referencedText ? 'اشرح أو رد باختصار على هذه الرسالة.' : '');
+  const userPrompt = cleanedContent || (referencedText ? 'اشرح أو رد على هذه الرسالة.' : '');
   if (!userPrompt && !referencedText) {
     return 'أهلاً بك يا مولاي السلطان، اكتب سؤالك وسأجيبك فوراً.';
   }
 
-  const finalUserMessage = referencedText
+  const finalContents = referencedText
     ? `الرسالة المرجعية:\n"""\n${referencedText}\n"""\n\nطلب المستخدم (${message.author.username}):\n${userPrompt}`
     : `سؤال المستخدم (${message.author.username}):\n${userPrompt}`;
 
-  let endpoint = `${routerBaseUrl}/v1/chat/completions`;
-  if (routerBaseUrl.endsWith('/chat/completions')) {
-    endpoint = routerBaseUrl;
-  } else if (routerBaseUrl.endsWith('/v1')) {
-    endpoint = `${routerBaseUrl}/chat/completions`;
-  }
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    signal: AbortSignal.timeout(AI_TIMEOUT_MS),
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${routerApiKey}`,
+  const response = await ai.models.generateContent({
+    model: 'gemini-2.5-flash',
+    contents: finalContents,
+    config: {
+      systemInstruction:
+        'أنت مساعد ذكي ومفيد داخل سيرفر ديسكورد. أجب بلغة المستخدم بوضوح وسرعة واختصار مناسب لديسكورد دون إطالة مملة.',
     },
-    body: JSON.stringify({
-      model: routerModel,
-      max_tokens: 450,
-      temperature: 0.6,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'أنت مساعد ذكي ومفيد داخل سيرفر ديسكورد. أجب بلغة المستخدم بوضوح وسرعة واختصار مناسب لديسكورد دون إطالة مملة.',
-        },
-        {
-          role: 'user',
-          content: finalUserMessage,
-        },
-      ],
-    }),
   });
 
-  if (!res.ok) {
-    const errBody = await res.text().catch(() => '');
-    throw new Error(`Router HTTP ${res.status}: ${errBody.slice(0, 300)}`);
-  }
-
-  const data = await res.json();
-  const reply = data?.choices?.[0]?.message?.content;
-  return (typeof reply === 'string' ? reply.trim() : '') || 'لم أتمكن من صياغة رد الآن.';
+  return (response.text || '').trim() || 'لم أتمكن من صياغة رد الآن.';
 }
 
 async function sendLongReply(message, text) {
@@ -1211,6 +1180,7 @@ client.on('messageCreate', async (message) => {
     scheduleStreakBoardUpdate(message.guild);
   }
 
+  // التحقق مما إذا كان المستخدم قد منشن البوت أو عمل Reply على رسالة البوت
   const isMentioned = message.mentions.has(client.user);
   let isReplyToBot = false;
 
@@ -1228,12 +1198,10 @@ client.on('messageCreate', async (message) => {
   const lastAi = aiCooldowns.get(message.author.id) || 0;
   if (now - lastAi < AI_COOLDOWN_MS) {
     const waitSec = Math.ceil((AI_COOLDOWN_MS - (now - lastAi)) / 1000);
-    await message
-      .reply({
-        content: `انتظر ${waitSec} ثانية قبل إرسال سؤال آخر.`,
-        allowedMentions: { repliedUser: false },
-      })
-      .catch(() => null);
+    await message.reply({
+      content: `انتظر ${waitSec} ثانية قبل إرسال سؤال آخر.`,
+      allowedMentions: { repliedUser: false },
+    }).catch(() => null);
     return;
   }
   aiCooldowns.set(message.author.id, now);
@@ -1241,13 +1209,13 @@ client.on('messageCreate', async (message) => {
   await message.channel.sendTyping().catch(() => null);
 
   try {
-    const routerReply = await askRouterForMessage(message);
-    await sendLongReply(message, routerReply);
+    const aiReply = await askGeminiForMessage(message);
+    await sendLongReply(message, aiReply);
   } catch (err) {
-    console.error('Router reply error:', err);
+    console.error('Gemini reply error:', err);
     await message
       .reply({
-        content: 'تعذر الحصول على رد حالياً، حاول مرة أخرى بعد قليل.',
+        content: 'تعذر الحصول على رد من Gemini حالياً، حاول مرة أخرى بعد قليل.',
         allowedMentions: { repliedUser: false },
       })
       .catch(() => null);
@@ -1314,11 +1282,10 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       const category = await getOrCreateTicketsCategory(guild, overwrites);
-      const safeName =
-        interaction.user.username
-          .toLowerCase()
-          .replace(/[^a-z0-9-_]/g, '')
-          .slice(0, 16) || 'member';
+      const safeName = interaction.user.username
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]/g, '')
+        .slice(0, 16) || 'member';
 
       const ticketChannel = await guild.channels
         .create({
