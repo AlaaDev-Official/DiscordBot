@@ -30,10 +30,31 @@ const client = new Client({
   ],
 });
 
-const GIVEAWAYS_FILE = path.join(__dirname, 'giveaways.json');
-const TICKETS_FILE = path.join(__dirname, 'tickets.json');
-const STREAK_FILE = path.join(__dirname, 'streak.json');
-const WARNINGS_FILE = path.join(__dirname, 'warnings.json');
+// استخدام مسار التخزين الدائم /data عند توفره (مثل Fly.io Volume)، وإلا المجلد الحالي
+const PERSISTENT_DIR = process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : __dirname);
+if (!fs.existsSync(PERSISTENT_DIR)) {
+  fs.mkdirSync(PERSISTENT_DIR, { recursive: true });
+}
+
+function resolveDataFilePath(filename) {
+  const targetPath = path.join(PERSISTENT_DIR, filename);
+  const legacyPath = path.join(__dirname, filename);
+
+  if (PERSISTENT_DIR !== __dirname && !fs.existsSync(targetPath) && fs.existsSync(legacyPath)) {
+    try {
+      fs.copyFileSync(legacyPath, targetPath);
+      console.log(`[DATA] Migrated ${legacyPath} -> ${targetPath}`);
+    } catch (err) {
+      console.error(`[DATA] Failed migrating ${filename}:`, err);
+    }
+  }
+  return targetPath;
+}
+
+const GIVEAWAYS_FILE = resolveDataFilePath('giveaways.json');
+const TICKETS_FILE = resolveDataFilePath('tickets.json');
+const STREAK_FILE = resolveDataFilePath('streak.json');
+const WARNINGS_FILE = resolveDataFilePath('warnings.json');
 
 const TICKET_PANEL_CHANNEL_NAME = '🎫・𝐓𝐢𝐜𝐤𝐞𝐭・🎫';
 const TICKETS_CONTAINER_NAME = '╭・🎫・『 𝐓𝐈𝐂𝐊𝐄𝐓𝐒 』';
@@ -79,6 +100,10 @@ server.listen(PORT, () => {
 });
 
 function atomicWriteJson(filePath, data) {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
   const tempPath = `${filePath}.${process.pid}.tmp`;
   fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tempPath, filePath);
@@ -99,17 +124,6 @@ async function safeReply(interaction, options) {
   } catch (err) {
     if (err?.code === 10062 || err?.code === 40060) return null;
     console.error('safeReply error:', err);
-    return null;
-  }
-}
-
-async function safeEditReply(interaction, options) {
-  try {
-    const payload = typeof options === 'string' ? { content: options } : { ...options };
-    return await interaction.editReply(payload);
-  } catch (err) {
-    if (err?.code === 10062 || err?.code === 10008) return null;
-    console.error('safeEditReply error:', err);
     return null;
   }
 }
@@ -205,16 +219,24 @@ async function sendStreakMilestoneMessage(guild, userId, streakDays) {
   });
 }
 
-function loadStreakData() {
+function ensureStreakFileExists() {
   if (!fs.existsSync(STREAK_FILE)) {
-    return { guilds: {} };
+    const initial = { guilds: {} };
+    atomicWriteJson(STREAK_FILE, initial);
+    console.log(`[STREAK] Initialized fresh ${STREAK_FILE}`);
   }
+}
+
+function loadStreakData() {
+  ensureStreakFileExists();
   try {
-    const parsed = JSON.parse(fs.readFileSync(STREAK_FILE, 'utf8'));
+    const raw = fs.readFileSync(STREAK_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
     return {
       guilds: parsed.guilds && typeof parsed.guilds === 'object' ? parsed.guilds : {},
     };
-  } catch {
+  } catch (err) {
+    console.error('[ERROR] Failed to parse streak.json:', err);
     return { guilds: {} };
   }
 }
@@ -271,6 +293,9 @@ function ensureMemberStreakRecord(guildStore, userId, username = 'Member', now =
     if (typeof guildStore.users[userId].lastAnnouncedStreak !== 'number') {
       guildStore.users[userId].lastAnnouncedStreak = 0;
     }
+    if (typeof guildStore.users[userId].bestStreak !== 'number') {
+      guildStore.users[userId].bestStreak = guildStore.users[userId].streak || 0;
+    }
   }
   return guildStore.users[userId];
 }
@@ -294,7 +319,7 @@ async function seedAllGuildMembers(guild) {
     }
   }
 
-  if (changed || !fs.existsSync(STREAK_FILE)) {
+  if (changed) {
     saveStreakData(data);
   }
 }
@@ -343,7 +368,6 @@ function buildStreakBoardEmbed(guild, guildStore) {
     .setTimestamp();
 }
 
-// يعتمد اللوح القديم الموجود في الروم ولا ينشئ لوحاً جديداً إلا إذا لم يوجد أي لوح قديم
 async function findExistingStreakBoardMessage(streakChannel) {
   const recentMessages = await streakChannel.messages.fetch({ limit: 50 }).catch(() => null);
   if (!recentMessages) return null;
@@ -379,7 +403,6 @@ async function updateStreakChannelBoard(guild) {
     boardMsg = await streakChannel.messages.fetch(guildStore.boardMessageId).catch(() => null);
   }
 
-  // لو لم يُعثر على الرسالة بالـ ID المحفوظ، نلتقط اللوح القديم الموجود في الروم ونعتمده
   if (!boardMsg) {
     boardMsg = await findExistingStreakBoardMessage(streakChannel);
     if (boardMsg && guildStore.boardMessageId !== boardMsg.id) {
@@ -428,26 +451,30 @@ async function recordMemberActivity(guild, user, { xpGain = 15, countMessage = t
   const record = ensureMemberStreakRecord(guildStore, user.id, user.username, now);
 
   const prevLevel = calculateLevelFromXp(record.xp || 0);
+  const currentStreak = Number(record.streak || 0);
   let streakIncreased = false;
 
   if (!record.lastStreakDay) {
-    record.streak = 1;
+    record.streak = currentStreak > 0 ? currentStreak : 1;
     record.lastStreakDay = todayKey;
-    streakIncreased = true;
+    if (record.streak === 1 && record.lastAnnouncedStreak === 0) {
+      streakIncreased = true;
+    }
   } else if (record.lastStreakDay === todayKey) {
-    // Already counted streak today
+    // نفس اليوم
   } else if (
     record.lastStreakDay === yesterdayKey ||
     (record.lastActiveAt && now - record.lastActiveAt <= STREAK_GRACE_MS)
   ) {
-    record.streak = (record.streak || 0) + 1;
+    record.streak = currentStreak + 1;
     record.lastStreakDay = todayKey;
     streakIncreased = true;
   } else {
     record.streak = 1;
     record.lastStreakDay = todayKey;
-    record.lastAnnouncedStreak = 0;
-    streakIncreased = true;
+    if (record.lastAnnouncedStreak !== 1) {
+      streakIncreased = true;
+    }
   }
 
   if ((record.streak || 0) > (record.bestStreak || 0)) {
@@ -1046,6 +1073,7 @@ const commands = [
 
 client.once('clientReady', async () => {
   console.log(`Bot is online as: ${client.user.tag}`);
+  ensureStreakFileExists();
 
   const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
   try {
@@ -1532,7 +1560,6 @@ client.on('interactionCreate', async (interaction) => {
     return safeReply(interaction, `⏳ تم إعطاء <@${targetUser.id}> تايم أوت لمدة **${durationInput}**.`);
   }
 
-  // ================= /warn =================
   if (commandName === 'warn') {
     const targetUser = interaction.options.getUser('user');
     const reason = interaction.options.getString('reason') || 'لم يتم تحديد سبب';
@@ -1581,7 +1608,6 @@ client.on('interactionCreate', async (interaction) => {
     return safeReply(interaction, { embeds: [warnEmbed] });
   }
 
-  // ================= /hype =================
   if (commandName === 'hype') {
     const targetUser = interaction.options.getUser('user');
 
@@ -1626,7 +1652,6 @@ client.on('interactionCreate', async (interaction) => {
     });
   }
 
-  // ================= /addrole =================
   if (commandName === 'addrole') {
     const targetUser = interaction.options.getUser('user');
     const role = interaction.options.getRole('role');
@@ -1676,7 +1701,6 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  // ================= Giveaways =================
   if (commandName === 'gcreate') {
     if (!canManageGiveaway(interaction)) {
       return safeReply(interaction, {
