@@ -250,6 +250,9 @@ function saveWarnings(data) {
 }
 
 function ensureMemberStreakRecord(guildStore, userId, username = 'Member', now = Date.now()) {
+  if (!guildStore.users) {
+    guildStore.users = {};
+  }
   if (!guildStore.users[userId]) {
     guildStore.users[userId] = {
       username,
@@ -285,7 +288,7 @@ async function seedAllGuildMembers(guild) {
   if (members) {
     for (const [, member] of members) {
       if (member.user?.bot) continue;
-      const before = Boolean(data.guilds[guild.id].users[member.id]);
+      const before = Boolean(data.guilds[guild.id].users?.[member.id]);
       ensureMemberStreakRecord(data.guilds[guild.id], member.id, member.user.username);
       if (!before) changed = true;
     }
@@ -340,6 +343,22 @@ function buildStreakBoardEmbed(guild, guildStore) {
     .setTimestamp();
 }
 
+// يعتمد اللوح القديم الموجود في الروم ولا ينشئ لوحاً جديداً إلا إذا لم يوجد أي لوح قديم
+async function findExistingStreakBoardMessage(streakChannel) {
+  const recentMessages = await streakChannel.messages.fetch({ limit: 50 }).catch(() => null);
+  if (!recentMessages) return null;
+
+  return (
+    recentMessages.find(
+      (msg) =>
+        msg.author?.id === client.user?.id &&
+        msg.embeds.some(
+          (emb) => emb.title && emb.title.includes('نظام الستريك والتلفيل')
+        )
+    ) || null
+  );
+}
+
 async function updateStreakChannelBoard(guild) {
   if (!guild) return;
   const streakChannel = guild.channels.cache.find(
@@ -355,8 +374,18 @@ async function updateStreakChannelBoard(guild) {
   const embed = buildStreakBoardEmbed(guild, guildStore);
 
   let boardMsg = null;
+
   if (guildStore.boardMessageId) {
     boardMsg = await streakChannel.messages.fetch(guildStore.boardMessageId).catch(() => null);
+  }
+
+  // لو لم يُعثر على الرسالة بالـ ID المحفوظ، نلتقط اللوح القديم الموجود في الروم ونعتمده
+  if (!boardMsg) {
+    boardMsg = await findExistingStreakBoardMessage(streakChannel);
+    if (boardMsg && guildStore.boardMessageId !== boardMsg.id) {
+      guildStore.boardMessageId = boardMsg.id;
+      saveStreakData(data);
+    }
   }
 
   if (boardMsg) {
@@ -1030,7 +1059,11 @@ client.once('clientReady', async () => {
 
   for (const [, guild] of client.guilds.cache) {
     await seedAllGuildMembers(guild);
-    await updateStreakChannelBoard(guild);
+    setTimeout(() => {
+      updateStreakChannelBoard(guild).catch((err) =>
+        console.error('Initial streak board sync error:', err)
+      );
+    }, 2000);
   }
 
   const giveaways = loadGiveaways();
@@ -1183,10 +1216,11 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       const category = await getOrCreateTicketsCategory(guild, overwrites);
-      const safeName = interaction.user.username
-        .toLowerCase()
-        .replace(/[^a-z0-9-_]/g, '')
-        .slice(0, 20) || 'user';
+      const safeName =
+        interaction.user.username
+          .toLowerCase()
+          .replace(/[^a-z0-9-_]/g, '')
+          .slice(0, 20) || 'user';
 
       const ticketChannel = await guild.channels
         .create({
