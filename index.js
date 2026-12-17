@@ -166,6 +166,94 @@ function canCloseTicket(member, guild) {
   return member.roles.highest.comparePositionTo(staffRole) >= 0;
 }
 
+// ================= Gemini AI Integration =================
+
+async function askAI(promptText) {
+  const apiKey =
+    process.env.AI_API_KEY || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY;
+  if (!apiKey) {
+    return 'مفتاح Gemini API غير مضبوط بعد (`AI_API_KEY`). أضفه في Secrets على Fly.io وأعد النشر.';
+  }
+
+  const provider = (
+    process.env.AI_PROVIDER ||
+    (apiKey.startsWith('AIza') ? 'gemini' : 'openai')
+  ).toLowerCase();
+
+  const systemInstruction =
+    'أنت مساعد ذكي داخل سيرفر ديسكورد. أجب بوضوح واختصار ومباشرة وبنبرة ودية طبيعية. خاطب المستخدم بلقب "يا مولاي السلطان" عند الملاءمة.';
+
+  try {
+    if (provider === 'gemini') {
+      const model = process.env.AI_MODEL || 'gemini-2.5-flash';
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: 'user', parts: [{ text: promptText }] }],
+        }),
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        console.error('Gemini API error:', res.status, errText);
+        return `حصل خطأ من خدمة Gemini (${res.status}).`;
+      }
+
+      const data = await res.json();
+      const replyText =
+        data?.candidates?.[0]?.content?.parts
+          ?.map((p) => p.text)
+          .filter(Boolean)
+          .join('\n')
+          .trim() || 'لم أتمكن من صياغة رد الآن.';
+
+      return replyText.slice(0, 1950);
+    }
+
+    const baseUrl =
+      process.env.AI_BASE_URL ||
+      (provider === 'groq'
+        ? 'https://api.groq.com/openai/v1/chat/completions'
+        : 'https://api.openai.com/v1/chat/completions');
+    const model =
+      process.env.AI_MODEL ||
+      (provider === 'groq' ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini');
+
+    const res = await fetch(baseUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: promptText },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      console.error('AI API error:', res.status, errText);
+      return `حصل خطأ من خدمة AI (${res.status}).`;
+    }
+
+    const data = await res.json();
+    const replyText =
+      data?.choices?.[0]?.message?.content?.trim() || 'لم أتمكن من صياغة رد الآن.';
+    return replyText.slice(0, 1950);
+  } catch (err) {
+    console.error('askAI network error:', err);
+    return 'تعذر الاتصال بخدمة AI حالياً، حاول مرة أخرى بعد قليل.';
+  }
+}
+
 // ================= Streak & 100-Level System =================
 
 function xpRequiredForLevel(level) {
@@ -1133,15 +1221,27 @@ client.on('messageReactionAdd', async (reaction, user) => {
 client.on('messageCreate', async (message) => {
   if (message.author.bot || !message.guild) return;
 
-  // رد تلقائي عند منشن البوت
+  // رد ذكي عبر Gemini عند منشن البوت
   const isMentioned =
     message.mentions.has(client.user.id) ||
     new RegExp(`^<@!?${client.user.id}>`).test(message.content.trim());
 
   if (isMentioned) {
-    await message
-      .reply(`أهلاً بك <@${message.author.id}>! كيف أقدر أساعدك؟`)
-      .catch((err) => console.error('Mention reply error:', err));
+    const cleanText = message.content
+      .replace(new RegExp(`<@!?${client.user.id}>`, 'g'), '')
+      .trim();
+
+    if (!cleanText) {
+      await message.reply(
+        `نعم يا مولاي السلطان <@${message.author.id}>؟ اكتب سؤالك أو كلامك بعد المنشن.`
+      );
+      return;
+    }
+
+    await message.channel.sendTyping().catch(() => null);
+    const aiReply = await askAI(cleanText);
+    await message.reply(aiReply).catch((err) => console.error('AI reply error:', err));
+    return;
   }
 
   if (message.channel.name === 'لا-ترسل') {
