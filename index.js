@@ -161,6 +161,34 @@ function canCloseTicket(member, guild) {
   return member.roles.highest.comparePositionTo(staffRole) >= 0;
 }
 
+// ================= Quick Greeting Helper =================
+
+function normalizeGreetingText(raw) {
+  return String(raw || '')
+    .replace(/<@!?\d+>/g, '')
+    .replace(/[ًٌٍَُِّْـ.,!?؟!…"'()[\]{}]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getGreetingReply(rawContent) {
+  const clean = normalizeGreetingText(rawContent);
+  if (!clean) return null;
+
+  if (
+    clean === 'السلام عليكم' ||
+    clean === 'السلام عليكم ورحمة الله وبركاته'
+  ) {
+    return 'وعليكم السلام ورحمة الله وبركاته';
+  }
+
+  if (clean === 'هلا') {
+    return 'هلا والله فيك';
+  }
+
+  return null;
+}
+
 // ================= Gemini AI Helper =================
 
 async function askGeminiForMessage(message) {
@@ -1180,7 +1208,15 @@ client.on('messageCreate', async (message) => {
     scheduleStreakBoardUpdate(message.guild);
   }
 
-  // التحقق مما إذا كان المستخدم قد منشن البوت أو عمل Reply على رسالة البوت
+  // رد فوري للتحيات بدون انتظار Gemini أو استهلاك cooldown
+  const greetingReply = getGreetingReply(message.content);
+  if (greetingReply) {
+    await message
+      .reply({ content: greetingReply, allowedMentions: { repliedUser: false } })
+      .catch((err) => console.error('Greeting reply error:', err));
+    return;
+  }
+
   const isMentioned = message.mentions.has(client.user);
   let isReplyToBot = false;
 
@@ -1198,10 +1234,12 @@ client.on('messageCreate', async (message) => {
   const lastAi = aiCooldowns.get(message.author.id) || 0;
   if (now - lastAi < AI_COOLDOWN_MS) {
     const waitSec = Math.ceil((AI_COOLDOWN_MS - (now - lastAi)) / 1000);
-    await message.reply({
-      content: `انتظر ${waitSec} ثانية قبل إرسال سؤال آخر.`,
-      allowedMentions: { repliedUser: false },
-    }).catch(() => null);
+    await message
+      .reply({
+        content: `انتظر ${waitSec} ثانية قبل إرسال سؤال آخر.`,
+        allowedMentions: { repliedUser: false },
+      })
+      .catch(() => null);
     return;
   }
   aiCooldowns.set(message.author.id, now);
@@ -1209,13 +1247,13 @@ client.on('messageCreate', async (message) => {
   await message.channel.sendTyping().catch(() => null);
 
   try {
-    const aiReply = await askGeminiForMessage(message);
-    await sendLongReply(message, aiReply);
+    const geminiReply = await askGeminiForMessage(message);
+    await sendLongReply(message, geminiReply);
   } catch (err) {
     console.error('Gemini reply error:', err);
     await message
       .reply({
-        content: 'تعذر الحصول على رد من Gemini حالياً، حاول مرة أخرى بعد قليل.',
+        content: 'تعذر الحصول على رد حالياً، حاول مرة أخرى بعد قليل.',
         allowedMentions: { repliedUser: false },
       })
       .catch(() => null);
@@ -1282,10 +1320,11 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       const category = await getOrCreateTicketsCategory(guild, overwrites);
-      const safeName = interaction.user.username
-        .toLowerCase()
-        .replace(/[^a-z0-9-_]/g, '')
-        .slice(0, 16) || 'member';
+      const safeName =
+        interaction.user.username
+          .toLowerCase()
+          .replace(/[^a-z0-9-_]/g, '')
+          .slice(0, 16) || 'member';
 
       const ticketChannel = await guild.channels
         .create({
