@@ -1,4 +1,3 @@
-require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
@@ -30,31 +29,14 @@ const client = new Client({
   ],
 });
 
-// استخدام مسار التخزين الدائم /data عند توفره (مثل Fly.io Volume)، وإلا المجلد الحالي
-const PERSISTENT_DIR = process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : __dirname);
-if (!fs.existsSync(PERSISTENT_DIR)) {
-  fs.mkdirSync(PERSISTENT_DIR, { recursive: true });
-}
+const routerApiKey = process.env.ROUTER_API_KEY;
+const routerBaseUrl = (process.env.ROUTER_BASE_URL || '').replace(/\/+$/, '');
+const routerModel = process.env.ROUTER_MODEL || 'gpt-4o-mini';
 
-function resolveDataFilePath(filename) {
-  const targetPath = path.join(PERSISTENT_DIR, filename);
-  const legacyPath = path.join(__dirname, filename);
-
-  if (PERSISTENT_DIR !== __dirname && !fs.existsSync(targetPath) && fs.existsSync(legacyPath)) {
-    try {
-      fs.copyFileSync(legacyPath, targetPath);
-      console.log(`[DATA] Migrated ${legacyPath} -> ${targetPath}`);
-    } catch (err) {
-      console.error(`[DATA] Failed migrating ${filename}:`, err);
-    }
-  }
-  return targetPath;
-}
-
-const GIVEAWAYS_FILE = resolveDataFilePath('giveaways.json');
-const TICKETS_FILE = resolveDataFilePath('tickets.json');
-const STREAK_FILE = resolveDataFilePath('streak.json');
-const WARNINGS_FILE = resolveDataFilePath('warnings.json');
+const GIVEAWAYS_FILE = path.join(__dirname, 'giveaways.json');
+const TICKETS_FILE = path.join(__dirname, 'tickets.json');
+const STREAK_FILE = path.join(__dirname, 'streak.json');
+const WARNINGS_FILE = path.join(__dirname, 'warnings.json');
 
 const TICKET_PANEL_CHANNEL_NAME = '🎫・𝐓𝐢𝐜𝐤𝐞𝐭・🎫';
 const TICKETS_CONTAINER_NAME = '╭・🎫・『 𝐓𝐈𝐂𝐊𝐄𝐓𝐒 』';
@@ -66,9 +48,11 @@ const MAX_LEVEL = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const STREAK_GRACE_MS = 48 * 60 * 60 * 1000;
 const XP_COOLDOWN_MS = 15 * 1000;
+const AI_COOLDOWN_MS = 6 * 1000;
 
 const activeTimers = new Map();
 const xpCooldowns = new Map();
+const aiCooldowns = new Map();
 const streakBoardTimers = new Map();
 const msgAsBotChannels = new Map();
 const pendingGiveawaySetups = new Map();
@@ -100,10 +84,6 @@ server.listen(PORT, () => {
 });
 
 function atomicWriteJson(filePath, data) {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
   const tempPath = `${filePath}.${process.pid}.tmp`;
   fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tempPath, filePath);
@@ -124,6 +104,17 @@ async function safeReply(interaction, options) {
   } catch (err) {
     if (err?.code === 10062 || err?.code === 40060) return null;
     console.error('safeReply error:', err);
+    return null;
+  }
+}
+
+async function safeEditReply(interaction, options) {
+  try {
+    const payload = typeof options === 'string' ? { content: options } : { ...options };
+    return await interaction.editReply(payload);
+  } catch (err) {
+    if (err?.code === 10062 || err?.code === 10008) return null;
+    console.error('safeEditReply error:', err);
     return null;
   }
 }
@@ -166,91 +157,89 @@ function canCloseTicket(member, guild) {
   return member.roles.highest.comparePositionTo(staffRole) >= 0;
 }
 
-// ================= Gemini AI Integration =================
+// ================= AI Router Helper =================
 
-async function askAI(promptText) {
-  const apiKey =
-    process.env.AI_API_KEY || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    return 'مفتاح Gemini API غير مضبوط بعد (`AI_API_KEY`). أضفه في Secrets على Fly.io وأعد النشر.';
+async function askGeminiForMessage(message) {
+  if (!routerApiKey || !routerBaseUrl) {
+    return 'إعدادات الراوتر غير مضبوطة في Fly.io Secrets (تحقق من ROUTER_API_KEY و ROUTER_BASE_URL).';
   }
 
-  const provider = (
-    process.env.AI_PROVIDER ||
-    (apiKey.startsWith('AIza') ? 'gemini' : 'openai')
-  ).toLowerCase();
+  const botId = client.user?.id;
+  const cleanedContent = message.content
+    .replace(new RegExp(`<@!?${botId}>`, 'g'), '')
+    .trim();
 
-  const systemInstruction =
-    'أنت مساعد ذكي داخل سيرفر ديسكورد. أجب بوضوح واختصار ومباشرة وبنبرة ودية طبيعية. خاطب المستخدم بلقب "يا مولاي السلطان" عند الملاءمة.';
-
-  try {
-    if (provider === 'gemini') {
-      const model = process.env.AI_MODEL || 'gemini-2.5-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts: [{ text: promptText }] }],
-        }),
-      });
-
-      if (!res.ok) {
-        const errText = await res.text();
-        console.error('Gemini API error:', res.status, errText);
-        return `حصل خطأ من خدمة Gemini (${res.status}).`;
+  let referencedText = '';
+  if (message.reference?.messageId) {
+    const refMsg = await message.channel.messages
+      .fetch(message.reference.messageId)
+      .catch(() => null);
+    if (refMsg) {
+      const refBody =
+        refMsg.content?.trim() ||
+        refMsg.embeds?.[0]?.description?.trim() ||
+        refMsg.embeds?.[0]?.title?.trim() ||
+        '';
+      if (refBody) {
+        referencedText = refBody.slice(0, 1200);
       }
-
-      const data = await res.json();
-      const replyText =
-        data?.candidates?.[0]?.content?.parts
-          ?.map((p) => p.text)
-          .filter(Boolean)
-          .join('\n')
-          .trim() || 'لم أتمكن من صياغة رد الآن.';
-
-      return replyText.slice(0, 1950);
     }
+  }
 
-    const baseUrl =
-      process.env.AI_BASE_URL ||
-      (provider === 'groq'
-        ? 'https://api.groq.com/openai/v1/chat/completions'
-        : 'https://api.openai.com/v1/chat/completions');
-    const model =
-      process.env.AI_MODEL ||
-      (provider === 'groq' ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini');
+  const userPrompt = cleanedContent || (referencedText ? 'اشرح أو رد على هذه الرسالة.' : '');
+  if (!userPrompt && !referencedText) {
+    return 'أهلاً بك يا مولاي السلطان، اكتب سؤالك وسأجيبك فوراً.';
+  }
 
-    const res = await fetch(baseUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: systemInstruction },
-          { role: 'user', content: promptText },
-        ],
-      }),
-    });
+  const finalUserMessage = referencedText
+    ? `الرسالة المرجعية:\n"""\n${referencedText}\n"""\n\nطلب المستخدم (${message.author.username}):\n${userPrompt}`
+    : `سؤال المستخدم (${message.author.username}):\n${userPrompt}`;
 
-    if (!res.ok) {
-      const errText = await res.text();
-      console.error('AI API error:', res.status, errText);
-      return `حصل خطأ من خدمة AI (${res.status}).`;
+  const endpoint = routerBaseUrl.endsWith('/v1')
+    ? `${routerBaseUrl}/chat/completions`
+    : `${routerBaseUrl}/v1/chat/completions`;
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${routerApiKey}`,
+    },
+    body: JSON.stringify({
+      model: routerModel,
+      messages: [
+        {
+          role: 'system',
+          content:
+            'أنت مساعد ذكي ومفيد داخل سيرفر ديسكورد. أجب بلغة المستخدم بوضوح وسرعة واختصار مناسب لديسكورد دون إطالة مملة.',
+        },
+        {
+          role: 'user',
+          content: finalUserMessage,
+        },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`Router HTTP ${res.status}: ${errBody.slice(0, 300)}`);
+  }
+
+  const data = await res.json();
+  const reply = data?.choices?.[0]?.message?.content;
+  return (typeof reply === 'string' ? reply.trim() : '') || 'لم أتمكن من صياغة رد الآن.';
+}
+
+async function sendLongReply(message, text) {
+  const chunkSize = 2000;
+  for (let i = 0; i < text.length; i += chunkSize) {
+    const part = text.slice(i, i + chunkSize);
+    if (i === 0) {
+      await message.reply({ content: part, allowedMentions: { repliedUser: false } });
+    } else {
+      await message.channel.send({ content: part });
     }
-
-    const data = await res.json();
-    const replyText =
-      data?.choices?.[0]?.message?.content?.trim() || 'لم أتمكن من صياغة رد الآن.';
-    return replyText.slice(0, 1950);
-  } catch (err) {
-    console.error('askAI network error:', err);
-    return 'تعذر الاتصال بخدمة AI حالياً، حاول مرة أخرى بعد قليل.';
   }
 }
 
@@ -307,24 +296,16 @@ async function sendStreakMilestoneMessage(guild, userId, streakDays) {
   });
 }
 
-function ensureStreakFileExists() {
-  if (!fs.existsSync(STREAK_FILE)) {
-    const initial = { guilds: {} };
-    atomicWriteJson(STREAK_FILE, initial);
-    console.log(`[STREAK] Initialized fresh ${STREAK_FILE}`);
-  }
-}
-
 function loadStreakData() {
-  ensureStreakFileExists();
+  if (!fs.existsSync(STREAK_FILE)) {
+    return { guilds: {} };
+  }
   try {
-    const raw = fs.readFileSync(STREAK_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(fs.readFileSync(STREAK_FILE, 'utf8'));
     return {
       guilds: parsed.guilds && typeof parsed.guilds === 'object' ? parsed.guilds : {},
     };
-  } catch (err) {
-    console.error('[ERROR] Failed to parse streak.json:', err);
+  } catch {
     return { guilds: {} };
   }
 }
@@ -381,9 +362,6 @@ function ensureMemberStreakRecord(guildStore, userId, username = 'Member', now =
     if (typeof guildStore.users[userId].lastAnnouncedStreak !== 'number') {
       guildStore.users[userId].lastAnnouncedStreak = 0;
     }
-    if (typeof guildStore.users[userId].bestStreak !== 'number') {
-      guildStore.users[userId].bestStreak = guildStore.users[userId].streak || 0;
-    }
   }
   return guildStore.users[userId];
 }
@@ -407,7 +385,7 @@ async function seedAllGuildMembers(guild) {
     }
   }
 
-  if (changed) {
+  if (changed || !fs.existsSync(STREAK_FILE)) {
     saveStreakData(data);
   }
 }
@@ -539,30 +517,26 @@ async function recordMemberActivity(guild, user, { xpGain = 15, countMessage = t
   const record = ensureMemberStreakRecord(guildStore, user.id, user.username, now);
 
   const prevLevel = calculateLevelFromXp(record.xp || 0);
-  const currentStreak = Number(record.streak || 0);
   let streakIncreased = false;
 
   if (!record.lastStreakDay) {
-    record.streak = currentStreak > 0 ? currentStreak : 1;
+    record.streak = 1;
     record.lastStreakDay = todayKey;
-    if (record.streak === 1 && record.lastAnnouncedStreak === 0) {
-      streakIncreased = true;
-    }
+    streakIncreased = true;
   } else if (record.lastStreakDay === todayKey) {
-    // نفس اليوم
+    // Already counted streak today
   } else if (
     record.lastStreakDay === yesterdayKey ||
     (record.lastActiveAt && now - record.lastActiveAt <= STREAK_GRACE_MS)
   ) {
-    record.streak = currentStreak + 1;
+    record.streak = (record.streak || 0) + 1;
     record.lastStreakDay = todayKey;
     streakIncreased = true;
   } else {
     record.streak = 1;
     record.lastStreakDay = todayKey;
-    if (record.lastAnnouncedStreak !== 1) {
-      streakIncreased = true;
-    }
+    record.lastAnnouncedStreak = 0;
+    streakIncreased = true;
   }
 
   if ((record.streak || 0) > (record.bestStreak || 0)) {
@@ -1161,32 +1135,29 @@ const commands = [
 
 client.once('clientReady', async () => {
   console.log(`Bot is online as: ${client.user.tag}`);
-  ensureStreakFileExists();
 
-  const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
-  try {
-    await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
-    console.log('Slash commands registered successfully!');
-  } catch (err) {
-    console.error('Slash command registration error:', err);
+  const token = process.env.DISCORD_TOKEN;
+  const clientId = process.env.CLIENT_ID || client.user.id;
+  if (token && clientId) {
+    const rest = new REST({ version: '10' }).setToken(token);
+    await rest
+      .put(Routes.applicationCommands(clientId), { body: commands })
+      .then(() => console.log('Slash commands registered successfully.'))
+      .catch((err) => console.error('Failed to register slash commands:', err));
   }
-
-  await ensureTicketPanels();
 
   for (const [, guild] of client.guilds.cache) {
     await seedAllGuildMembers(guild);
-    setTimeout(() => {
-      updateStreakChannelBoard(guild).catch((err) =>
-        console.error('Initial streak board sync error:', err)
-      );
-    }, 2000);
+    await updateStreakChannelBoard(guild);
   }
+
+  await ensureTicketPanels();
 
   const giveaways = loadGiveaways();
   for (const g of giveaways) {
     if (!g.ended) {
       if (g.endTime <= Date.now()) {
-        await finishGiveaway(g.id, false).catch(() => null);
+        await finishGiveaway(g.id, false);
       } else {
         scheduleGiveaway(g);
       }
@@ -1195,7 +1166,7 @@ client.once('clientReady', async () => {
 });
 
 client.on('guildMemberAdd', async (member) => {
-  if (!member.guild || member.user?.bot) return;
+  if (!member?.guild || member.user?.bot) return;
   const data = loadStreakData();
   if (!data.guilds[member.guild.id]) {
     data.guilds[member.guild.id] = { boardMessageId: null, users: {} };
@@ -1205,114 +1176,96 @@ client.on('guildMemberAdd', async (member) => {
   scheduleStreakBoardUpdate(member.guild);
 });
 
-client.on('messageReactionAdd', async (reaction, user) => {
-  if (user.bot || !reaction.message.guild) return;
-  const cooldownKey = `rx:${reaction.message.guild.id}:${user.id}`;
-  const last = xpCooldowns.get(cooldownKey) || 0;
-  if (Date.now() - last < XP_COOLDOWN_MS) return;
-  xpCooldowns.set(cooldownKey, Date.now());
-
-  await recordMemberActivity(reaction.message.guild, user, {
-    xpGain: 5,
-    countMessage: false,
-  });
-});
-
 client.on('messageCreate', async (message) => {
-  if (message.author.bot || !message.guild) return;
+  if (!message.guild || message.author?.bot) return;
 
-  // رد ذكي عبر Gemini عند منشن البوت
-  const isMentioned =
-    message.mentions.has(client.user.id) ||
-    new RegExp(`^<@!?${client.user.id}>`).test(message.content.trim());
-
-  if (isMentioned) {
-    const cleanText = message.content
-      .replace(new RegExp(`<@!?${client.user.id}>`, 'g'), '')
-      .trim();
-
-    if (!cleanText) {
-      await message.reply(
-        `نعم يا مولاي السلطان <@${message.author.id}>؟ اكتب سؤالك أو كلامك بعد المنشن.`
-      );
-      return;
-    }
-
-    await message.channel.sendTyping().catch(() => null);
-    const aiReply = await askAI(cleanText);
-    await message.reply(aiReply).catch((err) => console.error('AI reply error:', err));
-    return;
-  }
-
-  if (message.channel.name === 'لا-ترسل') {
-    await message.delete().catch((err) => {
-      console.error('Message delete error:', err);
-    });
-
-    const member =
-      message.member ||
-      (await message.guild.members.fetch(message.author.id).catch(() => null));
-
-    if (!member) return;
-
-    if (!member.bannable) {
-      await message.channel
-        .send(
-          `Deleted message from **${message.author.tag}**, but cannot ban due to role hierarchy or permissions.`
-        )
-        .catch(() => null);
-      return;
-    }
-
-    try {
-      await member.ban({ reason: 'Sent a message in #لا-ترسل' });
-    } catch (err) {
-      console.error('Auto-ban error:', err);
-    }
-    return;
-  }
-
-  const cooldownKey = `msg:${message.guild.id}:${message.author.id}`;
-  const last = xpCooldowns.get(cooldownKey) || 0;
-  if (Date.now() - last >= XP_COOLDOWN_MS) {
-    xpCooldowns.set(cooldownKey, Date.now());
-    const result = await recordMemberActivity(message.guild, message.author, {
+  const now = Date.now();
+  const lastXp = xpCooldowns.get(message.author.id) || 0;
+  if (now - lastXp >= XP_COOLDOWN_MS) {
+    xpCooldowns.set(message.author.id, now);
+    await recordMemberActivity(message.guild, message.author, {
       xpGain: 15,
       countMessage: true,
     });
-    if (result && result.leveledUp) {
-      await message.channel
-        .send(
-          `🎉 مبروك <@${message.author.id}>! وصلت إلى **اللفل ${result.newLevel}**!`
-        )
-        .catch(() => null);
+  } else {
+    const data = loadStreakData();
+    if (!data.guilds[message.guild.id]) {
+      data.guilds[message.guild.id] = { boardMessageId: null, users: {} };
     }
+    const rec = ensureMemberStreakRecord(
+      data.guilds[message.guild.id],
+      message.author.id,
+      message.author.username,
+      now
+    );
+    rec.messages = (rec.messages || 0) + 1;
+    rec.lastActiveAt = now;
+    saveStreakData(data);
+    scheduleStreakBoardUpdate(message.guild);
+  }
+
+  const isMentioned = message.mentions.has(client.user);
+  let isReplyToBot = false;
+
+  if (message.reference?.messageId) {
+    const refMsg = await message.channel.messages
+      .fetch(message.reference.messageId)
+      .catch(() => null);
+    if (refMsg && refMsg.author?.id === client.user?.id) {
+      isReplyToBot = true;
+    }
+  }
+
+  if (!isMentioned && !isReplyToBot) return;
+
+  const lastAi = aiCooldowns.get(message.author.id) || 0;
+  if (now - lastAi < AI_COOLDOWN_MS) {
+    const waitSec = Math.ceil((AI_COOLDOWN_MS - (now - lastAi)) / 1000);
+    await message
+      .reply({
+        content: `انتظر ${waitSec} ثانية قبل إرسال سؤال آخر.`,
+        allowedMentions: { repliedUser: false },
+      })
+      .catch(() => null);
+    return;
+  }
+  aiCooldowns.set(message.author.id, now);
+
+  await message.channel.sendTyping().catch(() => null);
+
+  try {
+    const aiReply = await askGeminiForMessage(message);
+    await sendLongReply(message, aiReply);
+  } catch (err) {
+    console.error('AI Router reply error:', err);
+    await message
+      .reply({
+        content: 'تعذر الحصول على رد حالياً، حاول مرة أخرى بعد قليل.',
+        allowedMentions: { repliedUser: false },
+      })
+      .catch(() => null);
   }
 });
 
 client.on('interactionCreate', async (interaction) => {
-  if (!interaction.guild) return;
-  const guild = interaction.guild;
-
-  // ================= Buttons =================
   if (interaction.isButton()) {
     if (interaction.customId === 'ticket_open') {
       const ticketsData = loadTicketsData();
-      if (!ticketsData.openTickets[guild.id]) {
-        ticketsData.openTickets[guild.id] = {};
-      }
-
-      const existingChannelId = ticketsData.openTickets[guild.id][interaction.user.id];
-      if (existingChannelId) {
-        const existingCh = guild.channels.cache.get(existingChannelId);
+      const existingTicketId = ticketsData.openTickets[interaction.user.id];
+      if (existingTicketId) {
+        const existingCh = interaction.guild?.channels.cache.get(existingTicketId);
         if (existingCh) {
           return safeReply(interaction, {
-            content: `لديك تيكت مفتوح بالفعل في <#${existingCh.id}>`,
+            content: `لديك تيكت مفتوح بالفعل: <#${existingCh.id}>`,
             ephemeral: true,
           });
         }
-        delete ticketsData.openTickets[guild.id][interaction.user.id];
+        delete ticketsData.openTickets[interaction.user.id];
+        saveTicketsData(ticketsData);
       }
+
+      const guild = interaction.guild;
+      if (!guild) return;
 
       const staffRole = guild.roles.cache.find(
         (r) => r.name.trim().toLowerCase() === STAFF_ROLE_NAME
@@ -1338,7 +1291,6 @@ client.on('interactionCreate', async (interaction) => {
             PermissionFlagsBits.ViewChannel,
             PermissionFlagsBits.SendMessages,
             PermissionFlagsBits.ManageChannels,
-            PermissionFlagsBits.ReadMessageHistory,
           ],
         },
       ];
@@ -1359,7 +1311,7 @@ client.on('interactionCreate', async (interaction) => {
         interaction.user.username
           .toLowerCase()
           .replace(/[^a-z0-9-_]/g, '')
-          .slice(0, 20) || 'user';
+          .slice(0, 16) || 'member';
 
       const ticketChannel = await guild.channels
         .create({
@@ -1368,91 +1320,86 @@ client.on('interactionCreate', async (interaction) => {
           parent: category?.id || null,
           permissionOverwrites: overwrites,
         })
-        .catch((err) => {
-          console.error('Create ticket channel error:', err);
-          return null;
-        });
+        .catch(() => null);
 
       if (!ticketChannel) {
         return safeReply(interaction, {
-          content: 'تعذر إنشاء قناة التيكت. تحقق من صلاحيات البوت.',
+          content: 'حدث خطأ أثناء إنشاء قناة التيكت.',
           ephemeral: true,
         });
       }
 
-      ticketsData.openTickets[guild.id][interaction.user.id] = ticketChannel.id;
+      ticketsData.openTickets[interaction.user.id] = ticketChannel.id;
       saveTicketsData(ticketsData);
 
-      const closeRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId('ticket_close')
-          .setLabel('Close Ticket')
-          .setEmoji('🔒')
-          .setStyle(ButtonStyle.Danger)
-      );
+      const closeBtn = new ButtonBuilder()
+        .setCustomId('ticket_close')
+        .setLabel('Close Ticket')
+        .setEmoji('🔒')
+        .setStyle(ButtonStyle.Danger);
+
+      const row = new ActionRowBuilder().addComponents(closeBtn);
 
       await ticketChannel.send({
-        content: `<@${interaction.user.id}> ${staffRole ? `<@&${staffRole.id}>` : ''}`,
+        content: `مرحباً <@${interaction.user.id}>${staffRole ? ` • <@&${staffRole.id}>` : ''}`,
         embeds: [
           new EmbedBuilder()
-            .setTitle('🎫 تيكت جديد')
+            .setTitle('🎫 تيكت جديدة')
             .setColor(0x5865f2)
-            .setDescription('أهلاً بك! اشرح طلبك أو مشكلتك هنا وسيتم الرد عليك في أقرب وقت.'),
+            .setDescription('اشرح طلبك أو مشكلتك هنا وسيقوم فريق الإدارة بالرد عليك.'),
         ],
-        components: [closeRow],
+        components: [row],
       });
 
       return safeReply(interaction, {
-        content: `✅ تم فتح التيكت الخاص بك: <#${ticketChannel.id}>`,
+        content: `تم فتح التيكت الخاصة بك: <#${ticketChannel.id}>`,
         ephemeral: true,
       });
     }
 
     if (interaction.customId === 'ticket_close') {
-      const member =
-        interaction.member ||
-        (await guild.members.fetch(interaction.user.id).catch(() => null));
-      const ticketsData = loadTicketsData();
-      const guildTickets = ticketsData.openTickets[guild.id] || {};
-      const ownerId = Object.keys(guildTickets).find(
-        (uid) => guildTickets[uid] === interaction.channel.id
-      );
-
-      const isOwner = ownerId && ownerId === interaction.user.id;
-      if (!isOwner && !canCloseTicket(member, guild)) {
+      if (!canCloseTicket(interaction.member, interaction.guild)) {
         return safeReply(interaction, {
-          content: 'لا تملك صلاحية إغلاق هذا التيكت.',
+          content: 'ليس لديك صلاحية إغلاق هذه التيكت.',
           ephemeral: true,
         });
       }
 
-      if (ownerId) {
-        delete guildTickets[ownerId];
-        saveTicketsData(ticketsData);
+      const ticketsData = loadTicketsData();
+      for (const [uid, chId] of Object.entries(ticketsData.openTickets)) {
+        if (chId === interaction.channelId) {
+          delete ticketsData.openTickets[uid];
+        }
       }
+      saveTicketsData(ticketsData);
 
-      await safeReply(interaction, { content: '🔒 جاري إغلاق التيكت...' });
+      await safeReply(interaction, {
+        content: 'سيتم إغلاق التيكت وحذف القناة خلال 3 ثوانٍ...',
+        ephemeral: true,
+      });
+
       setTimeout(() => {
-        interaction.channel.delete('Ticket closed').catch(() => null);
-      }, 1500);
+        interaction.channel?.delete().catch(() => null);
+      }, 3000);
       return;
     }
 
-    if (interaction.customId === 'gcreate_open_modal') {
-      const setup = pendingGiveawaySetups.get(interaction.user.id);
-      if (!setup) {
+    if (interaction.customId.startsWith('gcreate_continue_')) {
+      const setupKey = interaction.customId.replace('gcreate_continue_', '');
+      const pending = pendingGiveawaySetups.get(setupKey);
+      if (!pending || pending.userId !== interaction.user.id) {
         return safeReply(interaction, {
-          content: 'انتهت جلسة الإعداد، أعد استخدام `/gcreate`.',
+          content: 'انتهت جلسة إعداد الجيف أواي، أعد استخدام `/gcreate`.',
           ephemeral: true,
         });
       }
 
       const modal = new ModalBuilder()
-        .setCustomId('gcreate_modal')
+        .setCustomId(`gcreate_modal_${setupKey}`)
         .setTitle('إعداد الجيف أواي');
 
-      const timeInput = new TextInputBuilder()
-        .setCustomId('gw_time')
+      const durationInput = new TextInputBuilder()
+        .setCustomId('gw_duration')
         .setLabel('المدة (مثال: 10m, 2h, 1d)')
         .setStyle(TextInputStyle.Short)
         .setRequired(true);
@@ -1476,7 +1423,7 @@ client.on('interactionCreate', async (interaction) => {
         .setRequired(false);
 
       modal.addComponents(
-        new ActionRowBuilder().addComponents(timeInput),
+        new ActionRowBuilder().addComponents(durationInput),
         new ActionRowBuilder().addComponents(winnersInput),
         new ActionRowBuilder().addComponents(prizeInput),
         new ActionRowBuilder().addComponents(emojiInput)
@@ -1486,84 +1433,82 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  // ================= Modals =================
   if (interaction.isModalSubmit()) {
     if (interaction.customId === 'msgasbot_modal') {
-      const text = interaction.fields.getTextInputValue('msg_text');
-      const targetChannelId =
-        msgAsBotChannels.get(interaction.user.id) || interaction.channel.id;
+      const targetChannelId = msgAsBotChannels.get(interaction.user.id) || interaction.channelId;
       msgAsBotChannels.delete(interaction.user.id);
-
-      const targetChannel =
-        guild.channels.cache.get(targetChannelId) || interaction.channel;
-
-      if (!targetChannel || !targetChannel.isTextBased()) {
-        return safeReply(interaction, { content: 'القناة غير صالحة.', ephemeral: true });
+      const text = interaction.fields.getTextInputValue('bot_msg_input');
+      const targetCh = await interaction.guild?.channels.fetch(targetChannelId).catch(() => null);
+      if (!targetCh || !targetCh.isTextBased()) {
+        return safeReply(interaction, { content: 'القناة غير متاحة.', ephemeral: true });
       }
-
-      await targetChannel.send({ content: text });
-      return safeReply(interaction, {
-        content: `✅ تم إرسال الرسالة في <#${targetChannel.id}>`,
-        ephemeral: true,
-      });
+      await targetCh.send({ content: text });
+      return safeReply(interaction, { content: 'تم إرسال الرسالة بنجاح.', ephemeral: true });
     }
 
-    if (interaction.customId === 'gcreate_modal') {
-      const setup = pendingGiveawaySetups.get(interaction.user.id);
-      pendingGiveawaySetups.delete(interaction.user.id);
+    if (interaction.customId.startsWith('gcreate_modal_')) {
+      const setupKey = interaction.customId.replace('gcreate_modal_', '');
+      const pending = pendingGiveawaySetups.get(setupKey);
+      pendingGiveawaySetups.delete(setupKey);
 
-      const durationMs = parseDuration(interaction.fields.getTextInputValue('gw_time'));
-      const winnersCount = parseInt(interaction.fields.getTextInputValue('gw_winners'), 10);
-      const prize = interaction.fields.getTextInputValue('gw_prize').trim();
-      const emoji = interaction.fields.getTextInputValue('gw_emoji')?.trim() || '🎉';
-      const targetChannel =
-        (setup?.channelId && guild.channels.cache.get(setup.channelId)) ||
-        interaction.channel;
+      if (!pending || pending.userId !== interaction.user.id) {
+        return safeReply(interaction, { content: 'انتهت الجلسة.', ephemeral: true });
+      }
 
-      if (!durationMs || Number.isNaN(winnersCount) || winnersCount < 1 || !prize) {
+      const durationStr = interaction.fields.getTextInputValue('gw_duration');
+      const winnersNum = parseInt(interaction.fields.getTextInputValue('gw_winners'), 10);
+      const prize = interaction.fields.getTextInputValue('gw_prize');
+      const emoji = interaction.fields.getTextInputValue('gw_emoji') || '🎉';
+
+      const durationMs = parseDuration(durationStr);
+      if (!durationMs || !Number.isFinite(winnersNum) || winnersNum < 1) {
         return safeReply(interaction, {
-          content: 'بيانات غير صحيحة. تأكد من المدة وعدد الفائزين والجائزة.',
+          content: 'تأكد من صحة المدة وعدد الفائزين.',
           ephemeral: true,
         });
       }
 
-      const record = await createGiveawayRecord({
-        guild,
+      const targetChannel =
+        (await interaction.guild?.channels.fetch(pending.channelId).catch(() => null)) ||
+        interaction.channel;
+
+      await createGiveawayRecord({
+        guild: interaction.guild,
         channel: targetChannel,
         hostId: interaction.user.id,
         durationMs,
-        winnersCount,
+        winnersCount: winnersNum,
         prize,
         emoji,
         isDrop: false,
       });
 
       return safeReply(interaction, {
-        content: `✅ تم إنشاء الجيف أواي (\`${record.id}\`) في <#${targetChannel.id}>!`,
+        content: `تم إطلاق الجيف أواي في <#${targetChannel.id}>.`,
         ephemeral: true,
       });
     }
   }
 
-  // ================= Slash Commands =================
   if (!interaction.isChatInputCommand()) return;
+
   const { commandName } = interaction;
 
   if (commandName === 'ping') {
     const apiPing = Math.round(client.ws.ping);
-    return safeReply(interaction, `🏓 Pong! API Latency: **${apiPing}ms**`);
+    return safeReply(interaction, `🏓 Pong! WS Ping: **${apiPing}ms**`);
   }
 
   if (commandName === 'msgasbot') {
-    const channel = interaction.options.getChannel('channel') || interaction.channel;
-    msgAsBotChannels.set(interaction.user.id, channel.id);
+    const targetCh = interaction.options.getChannel('channel') || interaction.channel;
+    msgAsBotChannels.set(interaction.user.id, targetCh.id);
 
     const modal = new ModalBuilder()
       .setCustomId('msgasbot_modal')
       .setTitle('إرسال رسالة باسم البوت');
 
     const input = new TextInputBuilder()
-      .setCustomId('msg_text')
+      .setCustomId('bot_msg_input')
       .setLabel('نص الرسالة')
       .setStyle(TextInputStyle.Paragraph)
       .setRequired(true);
@@ -1573,41 +1518,32 @@ client.on('interactionCreate', async (interaction) => {
   }
 
   if (commandName === 'streak') {
-    const target = interaction.options.getUser('user') || interaction.user;
-    if (target.bot) {
-      return safeReply(interaction, { content: 'البوتات لا تملك ستريك أو لفلات.', ephemeral: true });
-    }
-
+    const targetUser = interaction.options.getUser('user') || interaction.user;
     const data = loadStreakData();
-    if (!data.guilds[guild.id]) {
-      data.guilds[guild.id] = { boardMessageId: null, users: {} };
-    }
-    const record = ensureMemberStreakRecord(
-      data.guilds[guild.id],
-      target.id,
-      target.username
-    );
-    saveStreakData(data);
-
-    const level = calculateLevelFromXp(record.xp || 0);
+    const guildStore = data.guilds[interaction.guildId] || { users: {} };
+    const info = guildStore.users?.[targetUser.id] || {
+      xp: 0,
+      streak: 0,
+      bestStreak: 0,
+      messages: 0,
+    };
+    const level = calculateLevelFromXp(info.xp || 0);
     const nextLvl = Math.min(MAX_LEVEL, level + 1);
     const nextXp = totalXpForLevel(nextLvl);
 
     const embed = new EmbedBuilder()
-      .setTitle(`📊 إحصائيات ${target.username}`)
+      .setTitle(`📊 إحصائيات ${targetUser.username}`)
       .setColor(0xff6b00)
       .addFields(
-        { name: '🔥 الستريك الحالي', value: `${record.streak || 0} يوم`, inline: true },
-        { name: '🏆 أعلى ستريك', value: `${record.bestStreak || 0} يوم`, inline: true },
-        { name: '⬆️ اللفل', value: `${level} / ${MAX_LEVEL}`, inline: true },
+        { name: '🔥 الستريك الحالي', value: `${info.streak || 0} يوم`, inline: true },
+        { name: '🏆 أعلى ستريك', value: `${info.bestStreak || 0} يوم`, inline: true },
+        { name: '💬 الرسائل', value: `${info.messages || 0}`, inline: true },
         {
-          name: '✨ الخبرة (XP)',
-          value: level >= MAX_LEVEL ? `${record.xp || 0} (MAX)` : `${record.xp || 0} / ${nextXp}`,
-          inline: true,
-        },
-        { name: '💬 الرسائل', value: `${record.messages || 0}`, inline: true }
-      )
-      .setThumbnail(target.displayAvatarURL());
+          name: '⚡ المستوى والخبرة',
+          value: `لفل **${level}** / ${MAX_LEVEL} (${info.xp || 0} / ${nextXp} XP)`,
+          inline: false,
+        }
+      );
 
     return safeReply(interaction, { embeds: [embed] });
   }
@@ -1615,253 +1551,130 @@ client.on('interactionCreate', async (interaction) => {
   if (commandName === 'clear') {
     const sub = interaction.options.getSubcommand();
     if (sub === 'msgs') {
-      const amount = interaction.options.getInteger('amount');
-      const deleted = await interaction.channel.bulkDelete(amount, true).catch(() => null);
+      const amount = interaction.options.getInteger('amount', true);
+      const deleted = await interaction.channel?.bulkDelete(amount, true).catch(() => null);
       return safeReply(interaction, {
-        content: `🧹 تم حذف **${deleted ? deleted.size : 0}** رسالة.`,
+        content: `تم حذف **${deleted?.size ?? 0}** رسالة.`,
         ephemeral: true,
       });
     }
   }
 
   if (commandName === 'kick') {
-    const targetUser = interaction.options.getUser('user');
-    const member = await guild.members.fetch(targetUser.id).catch(() => null);
-    if (!member) {
-      return safeReply(interaction, { content: 'العضو غير موجود في السيرفر.', ephemeral: true });
-    }
-    if (!member.kickable) {
-      return safeReply(interaction, { content: 'لا أملك صلاحية طرد هذا العضو.', ephemeral: true });
-    }
-    await member.kick(`Kicked by ${interaction.user.tag}`);
-    return safeReply(interaction, `👢 تم طرد <@${targetUser.id}> من السيرفر.`);
+    const user = interaction.options.getUser('user', true);
+    const member = await interaction.guild?.members.fetch(user.id).catch(() => null);
+    if (!member) return safeReply(interaction, { content: 'العضو غير موجود.', ephemeral: true });
+    await member.kick().catch(() => null);
+    return safeReply(interaction, `تم طرد <@${user.id}>.`);
   }
 
   if (commandName === 'ban') {
-    const targetUser = interaction.options.getUser('user');
-    const member = await guild.members.fetch(targetUser.id).catch(() => null);
-    if (member && !member.bannable) {
-      return safeReply(interaction, { content: 'لا أملك صلاحية حظر هذا العضو.', ephemeral: true });
-    }
-    await guild.members.ban(targetUser.id, { reason: `Banned by ${interaction.user.tag}` });
-    return safeReply(interaction, `🔨 تم حظر <@${targetUser.id}> من السيرفر.`);
+    const user = interaction.options.getUser('user', true);
+    await interaction.guild?.members.ban(user.id).catch(() => null);
+    return safeReply(interaction, `تم حظر <@${user.id}>.`);
   }
 
   if (commandName === 'timeout') {
-    const targetUser = interaction.options.getUser('user');
-    const durationInput = interaction.options.getString('duration') || '10m';
-    const ms = parseDuration(durationInput);
-
-    if (!ms || ms > 28 * DAY_MS) {
-      return safeReply(interaction, {
-        content: 'مدة غير صالحة (الحد الأقصى 28 يوماً، مثال: 10m, 2h, 1d).',
-        ephemeral: true,
-      });
+    const user = interaction.options.getUser('user', true);
+    const durationStr = interaction.options.getString('duration') || '10m';
+    const ms = parseDuration(durationStr);
+    if (!ms) {
+      return safeReply(interaction, { content: 'صيغة المدة غير صحيحة.', ephemeral: true });
     }
-
-    const member = await guild.members.fetch(targetUser.id).catch(() => null);
-    if (!member || !member.moderatable) {
-      return safeReply(interaction, {
-        content: 'لا أملك صلاحية إعطاء تايم أوت لهذا العضو.',
-        ephemeral: true,
-      });
-    }
-
-    await member.timeout(ms, `Timed out by ${interaction.user.tag}`);
-    return safeReply(interaction, `⏳ تم إعطاء <@${targetUser.id}> تايم أوت لمدة **${durationInput}**.`);
+    const member = await interaction.guild?.members.fetch(user.id).catch(() => null);
+    if (!member) return safeReply(interaction, { content: 'العضو غير موجود.', ephemeral: true });
+    await member.timeout(ms).catch(() => null);
+    return safeReply(interaction, `تم إعطاء تايم أوت لـ <@${user.id}> لمدة **${durationStr}**.`);
   }
 
   if (commandName === 'warn') {
-    const targetUser = interaction.options.getUser('user');
-    const reason = interaction.options.getString('reason') || 'لم يتم تحديد سبب';
-
-    if (targetUser.bot) {
-      return safeReply(interaction, { content: 'لا يمكنك تحذير البوتات!', ephemeral: true });
+    const user = interaction.options.getUser('user', true);
+    const reason = interaction.options.getString('reason') || 'بدون سبب محدد';
+    const warnings = loadWarnings();
+    if (!warnings.guilds[interaction.guildId]) {
+      warnings.guilds[interaction.guildId] = {};
     }
-
-    const warningsData = loadWarnings();
-    if (!warningsData.guilds[guild.id]) {
-      warningsData.guilds[guild.id] = {};
+    if (!warnings.guilds[interaction.guildId][user.id]) {
+      warnings.guilds[interaction.guildId][user.id] = [];
     }
-    if (!warningsData.guilds[guild.id][targetUser.id]) {
-      warningsData.guilds[guild.id][targetUser.id] = [];
-    }
-
-    const newWarn = {
-      id: Date.now().toString(36),
-      moderatorId: interaction.user.id,
+    warnings.guilds[interaction.guildId][user.id].push({
       reason,
-      timestamp: Date.now(),
-    };
-
-    warningsData.guilds[guild.id][targetUser.id].push(newWarn);
-    saveWarnings(warningsData);
-
-    const totalWarns = warningsData.guilds[guild.id][targetUser.id].length;
-
-    const warnEmbed = new EmbedBuilder()
-      .setTitle('⚠️ تحذير عضو')
-      .setColor(0xffcc00)
-      .addFields(
-        { name: 'العضو', value: `<@${targetUser.id}>`, inline: true },
-        { name: 'المشرف', value: `<@${interaction.user.id}>`, inline: true },
-        { name: 'عدد التحذيرات', value: `${totalWarns}`, inline: true },
-        { name: 'السبب', value: reason }
-      )
-      .setTimestamp();
-
-    await targetUser
-      .send(
-        `⚠️ لقد تم تحذيرك في سيرفر **${guild.name}**.\n**السبب:** ${reason}\n**إجمالي تحذيراتك:** ${totalWarns}`
-      )
-      .catch(() => null);
-
-    return safeReply(interaction, { embeds: [warnEmbed] });
+      by: interaction.user.id,
+      at: Date.now(),
+    });
+    saveWarnings(warnings);
+    const count = warnings.guilds[interaction.guildId][user.id].length;
+    return safeReply(
+      interaction,
+      `تم تحذير <@${user.id}> (إجمالي التحذيرات: **${count}**) — السبب: ${reason}`
+    );
   }
 
   if (commandName === 'hype') {
-    const targetUser = interaction.options.getUser('user');
-
-    if (targetUser.bot) {
-      return safeReply(interaction, { content: 'لا يمكنك إعطاء هايب للبوتات!', ephemeral: true });
-    }
-
+    const user = interaction.options.getUser('user', true);
     const data = loadStreakData();
-    if (!data.guilds[guild.id]) {
-      data.guilds[guild.id] = { boardMessageId: null, users: {} };
+    if (!data.guilds[interaction.guildId]) {
+      data.guilds[interaction.guildId] = { boardMessageId: null, users: {} };
     }
-    const guildStore = data.guilds[guild.id];
-    const record = ensureMemberStreakRecord(guildStore, targetUser.id, targetUser.username);
-
-    const currentLevel = calculateLevelFromXp(record.xp || 0);
-    if (currentLevel >= MAX_LEVEL) {
-      return safeReply(interaction, {
-        content: `<@${targetUser.id}> وصل بالفعل للحد الأقصى (لفل **${MAX_LEVEL}**)!`,
-        ephemeral: true,
-      });
-    }
-
-    const newLevel = currentLevel + 1;
-    record.xp = totalXpForLevel(newLevel);
-    record.level = newLevel;
-
+    const rec = ensureMemberStreakRecord(data.guilds[interaction.guildId], user.id, user.username);
+    const currentLvl = calculateLevelFromXp(rec.xp || 0);
+    const targetLvl = Math.min(MAX_LEVEL, currentLvl + 1);
+    rec.xp = Math.max(rec.xp || 0, totalXpForLevel(targetLvl));
+    rec.level = targetLvl;
     saveStreakData(data);
-    scheduleStreakBoardUpdate(guild);
-
-    const hypeEmbed = new EmbedBuilder()
-      .setTitle('🔥 HYPE FROM ALAA!')
-      .setColor(0xff00aa)
-      .setDescription(
-        `🎉 يا سلام! <@${targetUser.id}> حصل على **HYPE** من **علاء** لأنه عضو مميز جداً!\n\n` +
-          `⬆️ ارتفع لفله بمقدار **+1** (من **${currentLevel}** إلى **${newLevel}**)!`
-      )
-      .setTimestamp();
-
-    return safeReply(interaction, {
-      content: `<@${targetUser.id}>`,
-      embeds: [hypeEmbed],
-    });
+    scheduleStreakBoardUpdate(interaction.guild);
+    return safeReply(interaction, `✨ تم إعطاء هايب لـ <@${user.id}> ورفع لفله إلى **${targetLvl}**!`);
   }
 
   if (commandName === 'addrole') {
-    const targetUser = interaction.options.getUser('user');
-    const role = interaction.options.getRole('role');
-
-    const member = await guild.members.fetch(targetUser.id).catch(() => null);
-    if (!member) {
-      return safeReply(interaction, {
-        content: 'لم أتمكن من العثور على هذا العضو في السيرفر.',
-        ephemeral: true,
-      });
-    }
-
-    const botMember = guild.members.me;
-    if (!botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
-      return safeReply(interaction, {
-        content: 'لا أملك صلاحية Manage Roles لإعطاء الرولات.',
-        ephemeral: true,
-      });
-    }
-
-    if (role.position >= botMember.roles.highest.position) {
-      return safeReply(interaction, {
-        content:
-          'لا يمكنني إعطاء هذه الرول لأنها أعلى من رول البوت أو تساويها! ارفع رول البوت فوقها.',
-        ephemeral: true,
-      });
-    }
-
-    if (member.roles.cache.has(role.id)) {
-      return safeReply(interaction, {
-        content: `<@${targetUser.id}> يمتلك رول ${role} بالفعل!`,
-        ephemeral: true,
-      });
-    }
-
-    try {
-      await member.roles.add(role, `Added by ${interaction.user.tag} via /addrole`);
-      return safeReply(interaction, {
-        content: `✅ تم إعطاء <@${targetUser.id}> رول ${role} بنجاح!`,
-      });
-    } catch (err) {
-      console.error('addrole error:', err);
-      return safeReply(interaction, {
-        content: 'حدث خطأ أثناء محاولة إعطاء الرول. تأكد من الصلاحيات وترتيب الرولات.',
-        ephemeral: true,
-      });
-    }
+    const user = interaction.options.getUser('user', true);
+    const role = interaction.options.getRole('role', true);
+    const member = await interaction.guild?.members.fetch(user.id).catch(() => null);
+    if (!member) return safeReply(interaction, { content: 'العضو غير موجود.', ephemeral: true });
+    await member.roles.add(role.id).catch(() => null);
+    return safeReply(interaction, `تم إعطاء الرول **${role.name}** لـ <@${user.id}>.`);
   }
 
   if (commandName === 'gcreate') {
     if (!canManageGiveaway(interaction)) {
-      return safeReply(interaction, {
-        content: 'لا تملك صلاحية إنشاء جيف أواي.',
-        ephemeral: true,
-      });
+      return safeReply(interaction, { content: 'ليس لديك صلاحية إنشاء جيف أواي.', ephemeral: true });
     }
-    const channel = interaction.options.getChannel('channel') || interaction.channel;
-    pendingGiveawaySetups.set(interaction.user.id, { channelId: channel.id });
+    const ch = interaction.options.getChannel('channel') || interaction.channel;
+    const key = `${interaction.user.id}_${Date.now()}`;
+    pendingGiveawaySetups.set(key, { userId: interaction.user.id, channelId: ch.id });
 
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId('gcreate_open_modal')
-        .setLabel('فتح نموذج الجيف أواي')
-        .setStyle(ButtonStyle.Success)
-    );
+    const btn = new ButtonBuilder()
+      .setCustomId(`gcreate_continue_${key}`)
+      .setLabel('إدخال تفاصيل الجيف أواي')
+      .setStyle(ButtonStyle.Success);
 
     return safeReply(interaction, {
-      content: `اضغط الزر لفتح نموذج إنشاء الجيف أواي في <#${channel.id}>:`,
-      components: [row],
+      content: `اضغط الزر لإدخال تفاصيل الجيف أواي في <#${ch.id}>:`,
+      components: [new ActionRowBuilder().addComponents(btn)],
       ephemeral: true,
     });
   }
 
   if (commandName === 'gstart' || commandName === 'gdrop') {
     if (!canManageGiveaway(interaction)) {
-      return safeReply(interaction, {
-        content: 'لا تملك صلاحية إطلاق جيف أواي.',
-        ephemeral: true,
-      });
+      return safeReply(interaction, { content: 'ليس لديك صلاحية إطلاق جيف أواي.', ephemeral: true });
     }
-
-    const durationMs = parseDuration(interaction.options.getString('time'));
-    const winnersCount = interaction.options.getInteger('winners');
-    const prize = interaction.options.getString('prize');
+    const timeStr = interaction.options.getString('time', true);
+    const winnersCount = interaction.options.getInteger('winners', true);
+    const prize = interaction.options.getString('prize', true);
     const channel = interaction.options.getChannel('channel') || interaction.channel;
     const emoji = interaction.options.getString('emoji') || '🎉';
+    const ms = parseDuration(timeStr);
 
-    if (!durationMs) {
-      return safeReply(interaction, {
-        content: 'صيغة المدة غير صحيحة (مثال: 30s, 10m, 2h, 1d).',
-        ephemeral: true,
-      });
+    if (!ms) {
+      return safeReply(interaction, { content: 'مدة غير صالحة.', ephemeral: true });
     }
 
-    const record = await createGiveawayRecord({
-      guild,
+    await createGiveawayRecord({
+      guild: interaction.guild,
       channel,
       hostId: interaction.user.id,
-      durationMs,
+      durationMs: ms,
       winnersCount,
       prize,
       emoji,
@@ -1869,110 +1682,90 @@ client.on('interactionCreate', async (interaction) => {
     });
 
     return safeReply(interaction, {
-      content: `✅ تم إطلاق الجيف أواي (\`${record.id}\`) في <#${channel.id}>!`,
+      content: `تم بدء الجيف أواي في <#${channel.id}>.`,
       ephemeral: true,
     });
   }
 
-  if (commandName === 'gend') {
+  if (commandName === 'gend' || commandName === 'greroll') {
     if (!canManageGiveaway(interaction)) {
-      return safeReply(interaction, { content: 'لا تملك صلاحية إنهاء الجيف أواي.', ephemeral: true });
+      return safeReply(interaction, { content: 'ليس لديك صلاحية التحكم بالجيف أواي.', ephemeral: true });
     }
-    const id = interaction.options.getString('giveaway_id');
-    const res = await finishGiveaway(id, false);
-    return safeReply(interaction, {
-      content: res.ok ? `✅ تم إنهاء الجيف أواي \`${id}\`.` : `❌ ${res.message}`,
-      ephemeral: true,
-    });
-  }
-
-  if (commandName === 'greroll') {
-    if (!canManageGiveaway(interaction)) {
-      return safeReply(interaction, { content: 'لا تملك صلاحية إعادة السحب.', ephemeral: true });
-    }
-    const id = interaction.options.getString('giveaway_id');
-    const res = await finishGiveaway(id, true);
-    return safeReply(interaction, {
-      content: res.ok ? `🔁 تم إعادة سحب الفائزين للجيف أواي \`${id}\`.` : `❌ ${res.message}`,
-      ephemeral: true,
-    });
+    const gwId = interaction.options.getString('giveaway_id', true);
+    const res = await finishGiveaway(gwId, commandName === 'greroll');
+    return safeReply(interaction, { content: res.ok ? 'تم التحديث.' : res.message, ephemeral: true });
   }
 
   if (commandName === 'gdelete') {
     if (!canManageGiveaway(interaction)) {
-      return safeReply(interaction, { content: 'لا تملك صلاحية حذف الجيف أواي.', ephemeral: true });
+      return safeReply(interaction, { content: 'ليس لديك صلاحية حذف الجيف أواي.', ephemeral: true });
     }
-    const id = interaction.options.getString('giveaway_id');
+    const gwId = interaction.options.getString('giveaway_id', true);
     const giveaways = loadGiveaways();
-    const idx = giveaways.findIndex((g) => g.id === id && g.guildId === guild.id);
+    const idx = giveaways.findIndex((g) => g.id === gwId);
     if (idx === -1) {
-      return safeReply(interaction, { content: 'لم يتم العثور على الجيف أواي.', ephemeral: true });
+      return safeReply(interaction, { content: 'الجيف أواي غير موجود.', ephemeral: true });
     }
-
-    if (activeTimers.has(id)) {
-      clearTimeout(activeTimers.get(id));
-      activeTimers.delete(id);
-    }
-
-    const removed = giveaways.splice(idx, 1)[0];
+    const [removed] = giveaways.splice(idx, 1);
     saveGiveaways(giveaways);
-
-    const ch = await guild.channels.fetch(removed.channelId).catch(() => null);
-    const msg = ch && removed.messageId ? await ch.messages.fetch(removed.messageId).catch(() => null) : null;
+    if (activeTimers.has(gwId)) {
+      clearTimeout(activeTimers.get(gwId));
+      activeTimers.delete(gwId);
+    }
+    const ch = await interaction.guild?.channels.fetch(removed.channelId).catch(() => null);
+    const msg = ch ? await ch.messages.fetch(removed.messageId).catch(() => null) : null;
     if (msg) await msg.delete().catch(() => null);
-
-    return safeReply(interaction, { content: `🗑️ تم حذف الجيف أواي \`${id}\`.`, ephemeral: true });
+    return safeReply(interaction, { content: 'تم حذف الجيف أواي.', ephemeral: true });
   }
 
   if (commandName === 'glist') {
-    const active = loadGiveaways().filter((g) => g.guildId === guild.id && !g.ended);
+    const active = loadGiveaways().filter(
+      (g) => !g.ended && g.guildId === interaction.guildId
+    );
     if (active.length === 0) {
-      return safeReply(interaction, { content: 'لا توجد جيف أواي نشطة حالياً.', ephemeral: true });
+      return safeReply(interaction, { content: 'لا توجد جيف أوايات نشطة حالياً.', ephemeral: true });
     }
     const lines = active.map(
-      (g) => `• \`${g.id}\` — **${g.prize}** في <#${g.channelId}> (ينتهي <t:${Math.floor(g.endTime / 1000)}:R>)`
+      (g) => `• \`${g.id}\` — **${g.prize}** في <#${g.channelId}> (${formatRemaining(g.endTime)})`
     );
     return safeReply(interaction, { content: lines.join('\n'), ephemeral: true });
   }
 
-  if (commandName === 'giveaway') {
+  if (commandName === 'giveaway' && interaction.options.getSubcommand() === 'edit') {
     if (!canManageGiveaway(interaction)) {
-      return safeReply(interaction, { content: 'لا تملك صلاحية تعديل الجيف أواي.', ephemeral: true });
+      return safeReply(interaction, { content: 'ليس لديك صلاحية تعديل الجيف أواي.', ephemeral: true });
     }
-    const sub = interaction.options.getSubcommand();
-    if (sub === 'edit') {
-      const id = interaction.options.getString('giveaway_id');
-      const newWinners = interaction.options.getInteger('winners');
-      const newPrize = interaction.options.getString('prize');
-      const addTimeStr = interaction.options.getString('add_time');
+    const gwId = interaction.options.getString('giveaway_id', true);
+    const winners = interaction.options.getInteger('winners');
+    const prize = interaction.options.getString('prize');
+    const addTime = interaction.options.getString('add_time');
 
-      const giveaways = loadGiveaways();
-      const g = giveaways.find((item) => item.id === id && item.guildId === guild.id);
-      if (!g) {
-        return safeReply(interaction, { content: 'لم يتم العثور على الجيف أواي.', ephemeral: true });
-      }
-
-      if (newWinners) g.winnersCount = newWinners;
-      if (newPrize) g.prize = newPrize;
-      if (addTimeStr) {
-        const extraMs = parseDuration(addTimeStr);
-        if (!extraMs) {
-          return safeReply(interaction, { content: 'صيغة الوقت الإضافي غير صحيحة.', ephemeral: true });
-        }
-        g.endTime = Math.max(Date.now(), g.endTime) + extraMs;
-        if (!g.ended) scheduleGiveaway(g);
-      }
-
-      saveGiveaways(giveaways);
-
-      const ch = await guild.channels.fetch(g.channelId).catch(() => null);
-      const msg = ch && g.messageId ? await ch.messages.fetch(g.messageId).catch(() => null) : null;
-      if (msg && !g.ended) {
-        await msg.edit({ embeds: [buildGiveawayEmbed(g, false)] }).catch(() => null);
-      }
-
-      return safeReply(interaction, { content: `✅ تم تحديث الجيف أواي \`${id}\`.`, ephemeral: true });
+    const giveaways = loadGiveaways();
+    const g = giveaways.find((item) => item.id === gwId);
+    if (!g || g.ended) {
+      return safeReply(interaction, {
+        content: 'الجيف أواي غير موجود أو انتهى بالفعل.',
+        ephemeral: true,
+      });
     }
+
+    if (winners) g.winnersCount = winners;
+    if (prize) g.prize = prize;
+    if (addTime) {
+      const extraMs = parseDuration(addTime);
+      if (extraMs) g.endTime += extraMs;
+    }
+
+    saveGiveaways(giveaways);
+    scheduleGiveaway(g);
+
+    const ch = await interaction.guild?.channels.fetch(g.channelId).catch(() => null);
+    const msg = ch ? await ch.messages.fetch(g.messageId).catch(() => null) : null;
+    if (msg) {
+      await msg.edit({ embeds: [buildGiveawayEmbed(g, false)] }).catch(() => null);
+    }
+
+    return safeReply(interaction, { content: 'تم تعديل الجيف أواي بنجاح.', ephemeral: true });
   }
 });
 
