@@ -1351,6 +1351,8 @@ client.once('clientReady', async () => {
   }
 });
 
+const WELCOME_GIF_FILE = path.join(__dirname, 'giphy.gif');
+
 client.on('guildMemberAdd', async (member) => {
   if (!member?.guild || member.user?.bot) return;
 
@@ -1359,17 +1361,16 @@ client.on('guildMemberAdd', async (member) => {
   );
   if (welcomeChannel) {
     const logoEmoji = resolveLogoEmoji(member.guild);
-    const welcomeEmbed = new EmbedBuilder()
-      .setColor(0x5865f2)
-      .setDescription(`اهلا فيك <@${member.id}> نورت الدنيا ${logoEmoji}`)
-      .setImage(WELCOME_GIF_URL);
+    const payload = {
+      content: `اهلا فيك <@${member.id}> نورت الدنيا ${logoEmoji}`,
+      allowedMentions: { users: [member.id] },
+    };
 
-    await welcomeChannel
-      .send({
-        embeds: [welcomeEmbed],
-        allowedMentions: { users: [member.id] },
-      })
-      .catch(() => null);
+    if (fs.existsSync(WELCOME_GIF_FILE)) {
+      payload.files = [WELCOME_GIF_FILE];
+    }
+
+    await welcomeChannel.send(payload).catch(() => null);
   }
 
   const memberChannel = member.guild.channels.cache.find(
