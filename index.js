@@ -37,10 +37,11 @@ const geminiApiKey =
   'AQ.Ab8RN6K5n1JOYg3sElirV3F55Evd5NTivF0foaoPgpnU9TgTGA';
 const ai = new GoogleGenAI({ apiKey: geminiApiKey });
 
-const GIVEAWAYS_FILE = path.join(__dirname, 'giveaways.json');
-const TICKETS_FILE = path.join(__dirname, 'tickets.json');
-const STREAK_FILE = path.join(__dirname, 'streak.json');
-const WARNINGS_FILE = path.join(__dirname, 'warnings.json');
+const DATA_DIR = process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : __dirname);
+const GIVEAWAYS_FILE = path.join(DATA_DIR, 'giveaways.json');
+const TICKETS_FILE = path.join(DATA_DIR, 'tickets.json');
+const STREAK_FILE = path.join(DATA_DIR, 'streak.json');
+const WARNINGS_FILE = path.join(DATA_DIR, 'warnings.json');
 
 const TICKET_PANEL_CHANNEL_NAME = '🎫・𝐓𝐢𝐜𝐤𝐞𝐭・🎫';
 const TICKETS_CONTAINER_NAME = '╭・🎫・『 𝐓𝐈𝐂𝐊𝐄𝐓𝐒 』';
